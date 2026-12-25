@@ -15,5 +15,6 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 bytes = "1"
 core-router = { path = "crates/core-router" }
+mio = { version = "1", features = ["os-poll", "net"] }
 node-kit = { path = "crates/node-kit" }
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }

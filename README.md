@@ -142,7 +142,7 @@ Inspect live JSON metrics anytime:
 - [x] **Step 2**: `node-kit` (HTTP WHIP/WHEP + `str0m` fixed codec pinning), `origin-node` ↔ `edge-node`, browser test pages, and real WebRTC E2E test
 - [x] **Step 3-1**: Dynamic control plane (`EdgeRegistry`, `/control/edges`, `/control/route/{id}`, 13B UDP heartbeats & automatic expiry eviction)
 - [x] **Step 3-2**: Synchronized WebRTC DataChannel fanout (`0x04` MTU-safe relay, publisher DC + `POST /control/streams/{id}/data` server injection)
-- [ ] **Step 3-3**: `mio`/epoll event-driven wakeup loop replacing fixed tick sleep
+- [x] **Step 3-3**: `mio`/epoll event-driven wakeup loop (0% idle CPU, sub-millisecond socket wakeups, exact earliest timer deadline)
 
 ## License
 

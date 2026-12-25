@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 core-router.workspace = true
+mio.workspace = true
 node-kit.workspace = true
 str0m.workspace = true

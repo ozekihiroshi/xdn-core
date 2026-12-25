@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,8 @@ use core_router::{
     KeyframeKind, PliAggregator, RELAY_TYPE_DATA, RELAY_TYPE_MEDIA, StreamId, Target,
     UpstreamAction, ViewerId, encode_heartbeat, encode_pli,
 };
+use mio::net::UdpSocket;
+use mio::{Events, Interest, Poll, Token};
 use node_kit::{
     SignalingConfig, SignalingHandler, SignalingServer, build_server_rtc, detect_local_ipv4,
     json_escape, send_control_request,
@@ -488,6 +490,19 @@ impl SignalingHandler for EdgeState {
     }
 }
 
+const TOKEN_HTTP: Token = Token(0);
+const TOKEN_VIEWER: Token = Token(1);
+const TOKEN_RELAY: Token = Token(2);
+const MAX_IDLE_POLL: Duration = Duration::from_secs(1);
+
+fn min_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 pub struct EdgeRuntime {
     edge_id: EdgeId,
     max_viewers: u32,
@@ -504,7 +519,6 @@ pub struct EdgeRuntime {
 impl EdgeRuntime {
     pub fn bind(config: EdgeConfig) -> io::Result<Self> {
         let viewer_sock = UdpSocket::bind(config.viewer_udp_bind)?;
-        viewer_sock.set_nonblocking(true)?;
         let bound_viewer = viewer_sock.local_addr()?;
         let public_udp_addr = config.public_udp_addr.unwrap_or_else(|| {
             if bound_viewer.ip().is_unspecified() {
@@ -515,7 +529,6 @@ impl EdgeRuntime {
         });
 
         let relay_sock = UdpSocket::bind(config.relay_udp_bind)?;
-        relay_sock.set_nonblocking(true)?;
 
         let signaling = SignalingServer::bind(
             config.http_bind,
@@ -646,12 +659,15 @@ impl EdgeRuntime {
         self.state.data_messages_written
     }
 
-    /// Execute one non-blocking tick of signaling, relay media, viewer UDP, and timers.
-    pub fn step(&mut self, now: Instant) {
+    /// Execute one non-blocking tick of signaling, relay media/data, viewer UDP, and timers.
+    ///
+    /// Returns the earliest deadline at which timers (`str0m`, `PliAggregator`,
+    /// `FrameReassembler`, `DataReassembler`, heartbeat interval) need the next wakeup.
+    pub fn step(&mut self, now: Instant) -> Option<Instant> {
         // 1) Non-blocking HTTP WHEP signaling
         self.signaling.poll(&mut self.state);
 
-        // 2) Upstream media fragments from Origin
+        // 2) Upstream media & DataChannel fragments from Origin
         loop {
             match self.state.relay_sock.recv(&mut self.recv_buf) {
                 Ok(n) => {
@@ -675,16 +691,20 @@ impl EdgeRuntime {
             }
         }
 
-        // 4) Drive str0m viewer timeouts and prune disconnected sessions
+        // 4) Drive str0m viewer timeouts, collect earliest next deadline, and prune dead sessions
+        let mut next_deadline: Option<Instant> = None;
         let viewer_ids: Vec<ViewerId> = self.state.viewers.keys().copied().collect();
         for viewer_id in viewer_ids {
-            if let Some(deadline) = self.state.drain_viewer(viewer_id, now)
-                && deadline <= now
-            {
-                if let Some(session) = self.state.viewers.get_mut(&viewer_id) {
-                    let _ = session.rtc.handle_input(Input::Timeout(now));
+            if let Some(mut deadline) = self.state.drain_viewer(viewer_id, now) {
+                if deadline <= now {
+                    if let Some(session) = self.state.viewers.get_mut(&viewer_id) {
+                        let _ = session.rtc.handle_input(Input::Timeout(now));
+                    }
+                    if let Some(d) = self.state.drain_viewer(viewer_id, now) {
+                        deadline = d;
+                    }
                 }
-                let _ = self.state.drain_viewer(viewer_id, now);
+                next_deadline = min_instant(next_deadline, Some(deadline));
             }
             let dead = self
                 .state
@@ -720,13 +740,87 @@ impl EdgeRuntime {
         if due_hb {
             self.send_heartbeat(now);
         }
+
+        next_deadline = min_instant(next_deadline, self.state.pli.next_timeout());
+        next_deadline = min_instant(next_deadline, self.state.reassembler.next_timeout());
+        next_deadline = min_instant(next_deadline, self.state.data_reassembler.next_timeout());
+        if let Some(last_hb) = self.last_heartbeat_sent {
+            next_deadline = min_instant(next_deadline, Some(last_hb + self.heartbeat_interval));
+        }
+        next_deadline
     }
 
+    /// Create and register a `mio::Poll` covering HTTP signaling, viewer UDP, and relay UDP.
+    pub fn create_poll(&mut self) -> io::Result<Poll> {
+        let poll = Poll::new()?;
+        self.signaling.register(poll.registry(), TOKEN_HTTP)?;
+        poll.registry()
+            .register(&mut self.state.viewer_sock, TOKEN_VIEWER, Interest::READABLE)?;
+        poll.registry()
+            .register(&mut self.state.relay_sock, TOKEN_RELAY, Interest::READABLE)?;
+        Ok(poll)
+    }
+
+    /// Kernel event-driven main loop (`epoll`/`kqueue`/`IOCP` via `mio`): wakes immediately
+    /// on incoming HTTP/UDP packets or the earliest Sans I/O timer deadline.
     pub fn run(&mut self) -> ! {
-        let tick = Duration::from_millis(2);
+        let mut poll = self
+            .create_poll()
+            .expect("failed to initialize mio::Poll for edge-node");
+        let mut events = Events::with_capacity(64);
         loop {
-            self.step(Instant::now());
-            std::thread::sleep(tick);
+            let next_deadline = self.step(Instant::now());
+            let now = Instant::now();
+            let timeout = next_deadline
+                .map(|d| d.saturating_duration_since(now).min(MAX_IDLE_POLL))
+                .unwrap_or(MAX_IDLE_POLL);
+            match poll.poll(&mut events, Some(timeout)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => panic!("edge-node mio poll failed: {e}"),
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_router::fragment_media_frame;
+
+    #[test]
+    fn mio_poll_wakes_immediately_on_relay_udp_datagram_and_returns_next_deadline() {
+        let mut edge = EdgeRuntime::bind(EdgeConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            viewer_udp_bind: "127.0.0.1:0".parse().unwrap(),
+            relay_udp_bind: "127.0.0.1:0".parse().unwrap(),
+            origin_relay_addr: "127.0.0.1:10001".parse().unwrap(),
+            heartbeat_interval: Duration::from_secs(2),
+            ..EdgeConfig::default()
+        })
+        .expect("bind edge");
+        let relay_addr = edge.relay_udp_addr().unwrap();
+        let mut poll = edge.create_poll().expect("create_poll");
+        let mut events = Events::with_capacity(16);
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pkts =
+            fragment_media_frame(StreamId(1), true, true, 90_000, 90_000, 1, b"idr").unwrap();
+        sender.send_to(&pkts[0], relay_addr).unwrap();
+
+        let started = Instant::now();
+        poll.poll(&mut events, Some(Duration::from_secs(1)))
+            .expect("poll");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "mio::Poll must wake immediately on incoming relay UDP datagram"
+        );
+
+        let next_deadline = edge.step(Instant::now());
+        assert!(
+            next_deadline.is_some(),
+            "step() must report next heartbeat/timer deadline"
+        );
+        assert_eq!(edge.metrics().relay.frames_reassembled, 1);
     }
 }

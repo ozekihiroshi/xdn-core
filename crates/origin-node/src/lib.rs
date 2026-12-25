@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use core_router::{
@@ -13,6 +13,8 @@ use core_router::{
     RegistryMetrics, StreamId, Target, UpstreamAction, decode_heartbeat, decode_pli,
     fragment_data_message, fragment_media_frame,
 };
+use mio::net::UdpSocket;
+use mio::{Events, Interest, Poll, Token};
 use node_kit::{
     SignalingConfig, SignalingHandler, SignalingServer, build_server_rtc, detect_local_ipv4,
     is_h264_keyframe, json_escape, json_get_str, json_get_u64,
@@ -718,6 +720,19 @@ impl SignalingHandler for OriginState {
     }
 }
 
+const TOKEN_HTTP: Token = Token(0);
+const TOKEN_INGEST: Token = Token(1);
+const TOKEN_RELAY: Token = Token(2);
+const MAX_IDLE_POLL: Duration = Duration::from_secs(1);
+
+fn min_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 pub struct OriginRuntime {
     signaling: SignalingServer,
     state: OriginState,
@@ -727,7 +742,6 @@ pub struct OriginRuntime {
 impl OriginRuntime {
     pub fn bind(config: OriginConfig) -> io::Result<Self> {
         let ingest_sock = UdpSocket::bind(config.ingest_udp_bind)?;
-        ingest_sock.set_nonblocking(true)?;
         let bound_ingest = ingest_sock.local_addr()?;
         let public_udp_addr = config.public_udp_addr.unwrap_or_else(|| {
             if bound_ingest.ip().is_unspecified() {
@@ -738,7 +752,6 @@ impl OriginRuntime {
         });
 
         let relay_sock = UdpSocket::bind(config.relay_udp_bind)?;
-        relay_sock.set_nonblocking(true)?;
 
         let signaling = SignalingServer::bind(
             config.http_bind,
@@ -820,7 +833,10 @@ impl OriginRuntime {
     }
 
     /// Execute one non-blocking tick of signaling, relay PLI/heartbeats, ingest UDP, and timers.
-    pub fn step(&mut self, now: Instant) {
+    ///
+    /// Returns the earliest deadline at which timers (`str0m`, `PliAggregator`, `EdgeRegistry`)
+    /// need the next wakeup, allowing `mio::Poll` to sleep with 0% idle CPU.
+    pub fn step(&mut self, now: Instant) -> Option<Instant> {
         // 1) Non-blocking HTTP WHIP signaling + /control/* plane
         self.signaling.poll(&mut self.state);
 
@@ -848,16 +864,20 @@ impl OriginRuntime {
             }
         }
 
-        // 4) Drive str0m timeouts and prune disconnected sessions
+        // 4) Drive str0m timeouts, collect earliest next deadline, and prune dead sessions
+        let mut next_deadline: Option<Instant> = None;
         let streams: Vec<StreamId> = self.state.publishers.keys().copied().collect();
         for stream in streams {
-            if let Some(deadline) = self.state.drain_publisher(stream)
-                && deadline <= now
-            {
-                if let Some(pub_sess) = self.state.publishers.get_mut(&stream) {
-                    let _ = pub_sess.rtc.handle_input(Input::Timeout(now));
+            if let Some(mut deadline) = self.state.drain_publisher(stream) {
+                if deadline <= now {
+                    if let Some(pub_sess) = self.state.publishers.get_mut(&stream) {
+                        let _ = pub_sess.rtc.handle_input(Input::Timeout(now));
+                    }
+                    if let Some(d) = self.state.drain_publisher(stream) {
+                        deadline = d;
+                    }
                 }
-                let _ = self.state.drain_publisher(stream);
+                next_deadline = min_instant(next_deadline, Some(deadline));
             }
             let dead = self
                 .state
@@ -873,7 +893,9 @@ impl OriginRuntime {
         for action in self.state.pli.poll_timeout(now) {
             if let UpstreamAction::EmitPli { stream } = action {
                 self.state.request_publisher_keyframe(stream);
-                let _ = self.state.drain_publisher(stream);
+                if let Some(d) = self.state.drain_publisher(stream) {
+                    next_deadline = min_instant(next_deadline, Some(d));
+                }
             }
         }
 
@@ -887,13 +909,87 @@ impl OriginRuntime {
                 expired_edge.0
             );
         }
+
+        next_deadline = min_instant(next_deadline, self.state.pli.next_timeout());
+        next_deadline = min_instant(next_deadline, self.state.registry.next_timeout());
+        next_deadline
     }
 
+    /// Create and register a `mio::Poll` covering HTTP signaling, ingest UDP, and relay UDP.
+    pub fn create_poll(&mut self) -> io::Result<Poll> {
+        let poll = Poll::new()?;
+        self.signaling.register(poll.registry(), TOKEN_HTTP)?;
+        poll.registry()
+            .register(&mut self.state.ingest_sock, TOKEN_INGEST, Interest::READABLE)?;
+        poll.registry()
+            .register(&mut self.state.relay_sock, TOKEN_RELAY, Interest::READABLE)?;
+        Ok(poll)
+    }
+
+    /// Kernel event-driven main loop (`epoll`/`kqueue`/`IOCP` via `mio`): wakes immediately
+    /// on incoming HTTP/UDP packets or the earliest Sans I/O timer deadline.
     pub fn run(&mut self) -> ! {
-        let tick = Duration::from_millis(2);
+        let mut poll = self
+            .create_poll()
+            .expect("failed to initialize mio::Poll for origin-node");
+        let mut events = Events::with_capacity(64);
         loop {
-            self.step(Instant::now());
-            std::thread::sleep(tick);
+            let next_deadline = self.step(Instant::now());
+            let now = Instant::now();
+            let timeout = next_deadline
+                .map(|d| d.saturating_duration_since(now).min(MAX_IDLE_POLL))
+                .unwrap_or(MAX_IDLE_POLL);
+            match poll.poll(&mut events, Some(timeout)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => panic!("origin-node mio poll failed: {e}"),
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use node_kit::send_control_request;
+
+    #[test]
+    fn mio_poll_wakes_immediately_on_http_control_request() {
+        let mut origin = OriginRuntime::bind(OriginConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            ingest_udp_bind: "127.0.0.1:0".parse().unwrap(),
+            relay_udp_bind: "127.0.0.1:0".parse().unwrap(),
+            edges: Vec::new(),
+            ..OriginConfig::default()
+        })
+        .expect("bind origin");
+        let http_addr = origin.http_addr().unwrap();
+        let mut poll = origin.create_poll().expect("create_poll");
+        let mut events = Events::with_capacity(16);
+
+        let client = std::thread::spawn(move || {
+            send_control_request(
+                http_addr,
+                "GET",
+                "/health",
+                None,
+                None,
+                Duration::from_secs(2),
+            )
+            .expect("health request")
+        });
+
+        let started = Instant::now();
+        poll.poll(&mut events, Some(Duration::from_secs(1)))
+            .expect("poll");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "mio::Poll must wake immediately on incoming HTTP TCP connection"
+        );
+        let _ = origin.step(Instant::now());
+
+        let reply = client.join().unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, "{\"status\":\"ok\"}");
     }
 }

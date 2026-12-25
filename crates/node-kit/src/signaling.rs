@@ -9,10 +9,12 @@
 //! - `DELETE /{prefix}/{stream_id}/sessions/{session_id}` -> `200 OK` / `404 Not Found`
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use core_router::StreamId;
+use mio::net::{TcpListener, TcpStream};
+use mio::{Interest, Registry, Token};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -83,7 +85,6 @@ pub struct SignalingServer {
 impl SignalingServer {
     pub fn bind(addr: SocketAddr, config: SignalingConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
-        listener.set_nonblocking(true)?;
         Ok(Self { listener, config })
     }
 
@@ -91,14 +92,17 @@ impl SignalingServer {
         self.listener.local_addr()
     }
 
+    /// Register the underlying HTTP listener with a `mio::Registry` for zero-sleep
+    /// event-driven wakeups.
+    pub fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
+        registry.register(&mut self.listener, token, Interest::READABLE)
+    }
+
     /// Drain all currently queued HTTP connections without blocking the media loop.
     pub fn poll<H: SignalingHandler>(&self, handler: &mut H) {
         loop {
             match self.listener.accept() {
                 Ok((mut stream, _peer)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(self.config.io_timeout));
-                    let _ = stream.set_write_timeout(Some(self.config.io_timeout));
                     self.handle_connection(&mut stream, handler);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -108,14 +112,31 @@ impl SignalingServer {
     }
 
     fn handle_connection<H: SignalingHandler>(&self, stream: &mut TcpStream, handler: &mut H) {
-        let req = match read_http_request(stream) {
+        let deadline = Instant::now() + self.config.io_timeout;
+        let req = match read_http_request(stream, deadline) {
             Ok(req) => req,
             Err(HttpReadError::PayloadTooLarge) => {
-                let _ = write_response(stream, 413, "Payload Too Large", "text/plain", None, "payload too large");
+                let _ = write_response(
+                    stream,
+                    deadline,
+                    413,
+                    "Payload Too Large",
+                    "text/plain",
+                    None,
+                    "payload too large",
+                );
                 return;
             }
             Err(_) => {
-                let _ = write_response(stream, 400, "Bad Request", "text/plain", None, "malformed http request");
+                let _ = write_response(
+                    stream,
+                    deadline,
+                    400,
+                    "Bad Request",
+                    "text/plain",
+                    None,
+                    "malformed http request",
+                );
                 return;
             }
         };
@@ -123,30 +144,54 @@ impl SignalingServer {
         let path = req.target.split('?').next().unwrap_or(&req.target);
 
         if req.method == "OPTIONS" {
-            let _ = write_response(stream, 204, "No Content", "text/plain", None, "");
+            let _ = write_response(stream, deadline, 204, "No Content", "text/plain", None, "");
             return;
         }
 
         if req.method == "GET" && (path == "/" || path == "/index.html")
             && let Some(html) = self.config.index_html
         {
-            let _ = write_response(stream, 200, "OK", "text/html; charset=utf-8", None, html);
+            let _ = write_response(
+                stream,
+                deadline,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                None,
+                html,
+            );
             return;
         }
 
         if req.method == "GET" && path == "/health" {
-            let _ = write_response(stream, 200, "OK", "application/json", None, "{\"status\":\"ok\"}");
+            let _ = write_response(
+                stream,
+                deadline,
+                200,
+                "OK",
+                "application/json",
+                None,
+                "{\"status\":\"ok\"}",
+            );
             return;
         }
 
         if req.method == "GET" && path == "/metrics" {
             let body = handler.metrics_json();
-            let _ = write_response(stream, 200, "OK", "application/json", None, &body);
+            let _ = write_response(stream, deadline, 200, "OK", "application/json", None, &body);
             return;
         }
 
         if !self.is_authorized(&req.authorization) {
-            let _ = write_response(stream, 401, "Unauthorized", "text/plain", None, "unauthorized");
+            let _ = write_response(
+                stream,
+                deadline,
+                401,
+                "Unauthorized",
+                "text/plain",
+                None,
+                "unauthorized",
+            );
             return;
         }
 
@@ -154,7 +199,15 @@ impl SignalingServer {
             && let Some((status, reason, body)) =
                 handler.on_control(&req.method, path, &req.body)
         {
-            let _ = write_response(stream, status, reason, "application/json", None, &body);
+            let _ = write_response(
+                stream,
+                deadline,
+                status,
+                reason,
+                "application/json",
+                None,
+                &body,
+            );
             return;
         }
 
@@ -162,14 +215,26 @@ impl SignalingServer {
         match (req.method.as_str(), segments.as_slice()) {
             ("POST", [prefix, stream_str]) if *prefix == self.config.prefix => {
                 let Ok(stream_num) = stream_str.parse::<u64>() else {
-                    let _ = write_response(stream, 400, "Bad Request", "text/plain", None, "invalid stream_id");
+                    let _ = write_response(
+                        stream,
+                        deadline,
+                        400,
+                        "Bad Request",
+                        "text/plain",
+                        None,
+                        "invalid stream_id",
+                    );
                     return;
                 };
                 match handler.on_offer(StreamId(stream_num), &req.body) {
                     Ok((session_id, answer_sdp)) => {
-                        let location = format!("/{}/{}/sessions/{}", self.config.prefix, stream_num, session_id);
+                        let location = format!(
+                            "/{}/{}/sessions/{}",
+                            self.config.prefix, stream_num, session_id
+                        );
                         let _ = write_response(
                             stream,
+                            deadline,
                             201,
                             "Created",
                             "application/sdp",
@@ -178,7 +243,15 @@ impl SignalingServer {
                         );
                     }
                     Err(err) => {
-                        let _ = write_response(stream, 400, "Bad Request", "text/plain", None, &err);
+                        let _ = write_response(
+                            stream,
+                            deadline,
+                            400,
+                            "Bad Request",
+                            "text/plain",
+                            None,
+                            &err,
+                        );
                     }
                 }
             }
@@ -188,17 +261,49 @@ impl SignalingServer {
                 let (Ok(stream_num), Ok(session_id)) =
                     (stream_str.parse::<u64>(), session_str.parse::<u64>())
                 else {
-                    let _ = write_response(stream, 400, "Bad Request", "text/plain", None, "invalid id");
+                    let _ = write_response(
+                        stream,
+                        deadline,
+                        400,
+                        "Bad Request",
+                        "text/plain",
+                        None,
+                        "invalid id",
+                    );
                     return;
                 };
                 if handler.on_delete(StreamId(stream_num), session_id) {
-                    let _ = write_response(stream, 200, "OK", "text/plain", None, "deleted");
+                    let _ = write_response(
+                        stream,
+                        deadline,
+                        200,
+                        "OK",
+                        "text/plain",
+                        None,
+                        "deleted",
+                    );
                 } else {
-                    let _ = write_response(stream, 404, "Not Found", "text/plain", None, "session not found");
+                    let _ = write_response(
+                        stream,
+                        deadline,
+                        404,
+                        "Not Found",
+                        "text/plain",
+                        None,
+                        "session not found",
+                    );
                 }
             }
             _ => {
-                let _ = write_response(stream, 404, "Not Found", "text/plain", None, "not found");
+                let _ = write_response(
+                    stream,
+                    deadline,
+                    404,
+                    "Not Found",
+                    "text/plain",
+                    None,
+                    "not found",
+                );
             }
         }
     }
@@ -230,7 +335,39 @@ enum HttpReadError {
     PayloadTooLarge,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadError> {
+fn read_with_deadline(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Result<usize, HttpReadError> {
+    loop {
+        match stream.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(HttpReadError::Io);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return Err(HttpReadError::Io),
+        }
+    }
+}
+
+fn write_all_with_deadline(stream: &mut TcpStream, mut data: &[u8], deadline: Instant) -> io::Result<()> {
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "closed")),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "write timeout"));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_http_request(stream: &mut TcpStream, deadline: Instant) -> Result<HttpRequest, HttpReadError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
     let header_end;
@@ -243,7 +380,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErro
         if buf.len() >= MAX_HEADER_BYTES {
             return Err(HttpReadError::PayloadTooLarge);
         }
-        let n = stream.read(&mut tmp).map_err(|_| HttpReadError::Io)?;
+        let n = read_with_deadline(stream, &mut tmp, deadline)?;
         if n == 0 {
             return Err(HttpReadError::Malformed);
         }
@@ -279,7 +416,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErro
 
     let body_start = header_end + 4;
     while buf.len() < body_start + content_length {
-        let n = stream.read(&mut tmp).map_err(|_| HttpReadError::Io)?;
+        let n = read_with_deadline(stream, &mut tmp, deadline)?;
         if n == 0 {
             return Err(HttpReadError::Malformed);
         }
@@ -303,6 +440,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 fn write_response(
     stream: &mut TcpStream,
+    deadline: Instant,
     status: u16,
     reason: &str,
     content_type: &str,
@@ -326,11 +464,11 @@ fn write_response(
     }
     head.push_str("\r\n");
 
-    stream.write_all(head.as_bytes())?;
+    write_all_with_deadline(stream, head.as_bytes(), deadline)?;
     if !body.is_empty() {
-        stream.write_all(body.as_bytes())?;
+        write_all_with_deadline(stream, body.as_bytes(), deadline)?;
     }
-    stream.flush()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -364,7 +502,7 @@ mod tests {
     }
 
     fn send_raw_http(addr: SocketAddr, req: &str) -> String {
-        let mut client = TcpStream::connect(addr).expect("connect");
+        let mut client = std::net::TcpStream::connect(addr).expect("connect");
         client.write_all(req.as_bytes()).expect("write");
         let mut out = String::new();
         client.read_to_string(&mut out).expect("read");

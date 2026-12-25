@@ -133,7 +133,7 @@ bash scripts/run-local.sh
 - [x] **Step 2**：`node-kit`（HTTP WHIP/WHEP＋`str0m` 固定コーデック）、`origin-node` ↔ `edge-node`、ブラウザ検証ページ、実 WebRTC E2E 結合テスト
 - [x] **Step 3-1**：動的制御プレーン（`EdgeRegistry`・`/control/edges`・`/control/route/{id}`・13B UDP ハートビート＆失効自動退去）
 - [x] **Step 3-2**：映像同期 WebRTC DataChannel ファンアウト（`0x04` 分割リレー・配信元 DC＋`POST /control/streams/{id}/data` サーバ注入）
-- [ ] **Step 3-3**：`mio` イベント駆動ループ化（固定 sleep 廃止・最短起床）
+- [x] **Step 3-3**：`mio` / `epoll` イベント駆動ループ化（固定 sleep 廃止・待機 CPU 0%・最短タイマー起床）
 
 ## ライセンス
 

@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 core-router.workspace = true
+mio.workspace = true
 str0m.workspace = true
