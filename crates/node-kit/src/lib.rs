@@ -8,6 +8,9 @@ pub mod codec;
 pub mod h264;
 pub mod signaling;
 
-pub use codec::{H264_PROFILE_LEVEL_ID, H264_PT, H264_RTX_PT, build_fixed_rtc};
+pub use codec::{
+    H264_PROFILE_LEVEL_ID, H264_PT, H264_RTX_PT, build_fixed_rtc, build_server_rtc,
+    detect_local_ipv4,
+};
 pub use h264::is_h264_keyframe;
 pub use signaling::{SignalingConfig, SignalingHandler, SignalingServer};

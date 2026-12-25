@@ -11,7 +11,10 @@ use core_router::{
     CoreMetrics, EdgeId, ForwardTable, FrameReassembler, PliAggregator, StreamId, Target,
     UpstreamAction, decode_pli, fragment_media_frame,
 };
-use node_kit::{SignalingConfig, SignalingHandler, SignalingServer, build_fixed_rtc, is_h264_keyframe};
+use node_kit::{
+    SignalingConfig, SignalingHandler, SignalingServer, build_server_rtc, detect_local_ipv4,
+    is_h264_keyframe,
+};
 use str0m::change::SdpOffer;
 use str0m::media::{KeyframeRequestKind, MediaData, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
@@ -34,7 +37,7 @@ impl Default for OriginConfig {
     fn default() -> Self {
         Self {
             http_bind: "127.0.0.1:8080".parse().unwrap(),
-            ingest_udp_bind: "127.0.0.1:10000".parse().unwrap(),
+            ingest_udp_bind: "0.0.0.0:10000".parse().unwrap(),
             public_udp_addr: None,
             relay_udp_bind: "127.0.0.1:10001".parse().unwrap(),
             edges: vec![(EdgeId(1), "127.0.0.1:11001".parse().unwrap())],
@@ -76,7 +79,7 @@ impl OriginState {
         offer_sdp: &str,
         now: Instant,
     ) -> Result<(u64, String), String> {
-        let mut rtc = build_fixed_rtc(now);
+        let mut rtc = build_server_rtc(now);
         let candidate = Candidate::host(self.public_udp_addr, "udp")
             .map_err(|e| format!("invalid host candidate: {e}"))?;
         rtc.add_local_candidate(candidate);
@@ -199,6 +202,9 @@ impl OriginState {
                         .send_to(&transmit.contents, transmit.destination);
                 }
                 Output::Event(event) => match event {
+                    Event::Connected => {
+                        eprintln!("[origin-node] stream {} publisher connected", stream.0);
+                    }
                     Event::MediaAdded(added) => {
                         if let Some(pub_sess) = self.publishers.get_mut(&stream) {
                             match added.kind {
@@ -217,10 +223,9 @@ impl OriginState {
     }
 
     fn handle_ingest_datagram(&mut self, raw: &[u8], src: SocketAddr, now: Instant) {
-        let Ok(local) = self.ingest_sock.local_addr() else {
-            return;
-        };
-        let Ok(receive) = Receive::new(Protocol::Udp, src, local, raw) else {
+        // Use the advertised candidate address as `destination` so `str0m` matches
+        // incoming packets even when the socket is bound to `0.0.0.0`.
+        let Ok(receive) = Receive::new(Protocol::Udp, src, self.public_udp_addr, raw) else {
             return;
         };
         let input = Input::Receive(now, receive);
@@ -305,7 +310,14 @@ impl OriginRuntime {
     pub fn bind(config: OriginConfig) -> io::Result<Self> {
         let ingest_sock = UdpSocket::bind(config.ingest_udp_bind)?;
         ingest_sock.set_nonblocking(true)?;
-        let public_udp_addr = config.public_udp_addr.unwrap_or(ingest_sock.local_addr()?);
+        let bound_ingest = ingest_sock.local_addr()?;
+        let public_udp_addr = config.public_udp_addr.unwrap_or_else(|| {
+            if bound_ingest.ip().is_unspecified() {
+                SocketAddr::from((detect_local_ipv4(), bound_ingest.port()))
+            } else {
+                bound_ingest
+            }
+        });
 
         let relay_sock = UdpSocket::bind(config.relay_udp_bind)?;
         relay_sock.set_nonblocking(true)?;
@@ -346,6 +358,10 @@ impl OriginRuntime {
 
     pub fn ingest_udp_addr(&self) -> io::Result<SocketAddr> {
         self.state.ingest_sock.local_addr()
+    }
+
+    pub fn public_udp_addr(&self) -> SocketAddr {
+        self.state.public_udp_addr
     }
 
     pub fn relay_udp_addr(&self) -> io::Result<SocketAddr> {

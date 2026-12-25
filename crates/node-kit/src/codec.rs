@@ -1,8 +1,9 @@
-//! Deterministic `str0m` codec pinning shared by Origin and Edge nodes.
+//! Deterministic `str0m` codec pinning and local network helpers shared by Origin and Edge nodes.
 
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::time::Instant;
 
-use str0m::Rtc;
+use str0m::{Rtc, RtcConfig};
 
 /// Payload Type pinned for H.264 Constrained Baseline (`42e01f`, `packetization-mode=1`).
 pub const H264_PT: u8 = 108;
@@ -12,11 +13,7 @@ pub const H264_RTX_PT: u8 = 109;
 /// and universal compatibility across OBS WHIP, Chrome, Firefox, and Safari.
 pub const H264_PROFILE_LEVEL_ID: u32 = 0x42e01f;
 
-/// Build a `str0m::Rtc` instance pinned exclusively to:
-/// - Video: H.264 Constrained Baseline (`42e01f`), `packetization-mode=1`
-/// - Audio: Opus 48 kHz (without RED)
-/// - Frame mode (`set_rtp_mode(false)`) so `Event::MediaData` / `Writer::write` operate on frames.
-pub fn build_fixed_rtc(now: Instant) -> Rtc {
+fn fixed_codec_config() -> RtcConfig {
     let mut config = Rtc::builder()
         .clear_codecs()
         .enable_opus(true, false)
@@ -29,7 +26,39 @@ pub fn build_fixed_rtc(now: Instant) -> Rtc {
         H264_PROFILE_LEVEL_ID,
     );
 
-    config.build(now)
+    config
+}
+
+/// Build a full-ICE `str0m::Rtc` instance (used by client peers / tests) pinned exclusively to:
+/// - Video: H.264 Constrained Baseline (`42e01f`), `packetization-mode=1`
+/// - Audio: Opus 48 kHz (without RED)
+/// - Frame mode (`set_rtp_mode(false)`)
+pub fn build_fixed_rtc(now: Instant) -> Rtc {
+    fixed_codec_config().build(now)
+}
+
+/// Build an ICE-Lite server `str0m::Rtc` instance (used by Origin and Edge nodes).
+///
+/// ICE-Lite lets browsers with mDNS-obfuscated local candidates (e.g. `recvonly`
+/// WHEP tabs without camera/mic permission) complete ICE cleanly by probing the
+/// server's concrete host candidate directly.
+pub fn build_server_rtc(now: Instant) -> Rtc {
+    fixed_codec_config().set_ice_lite(true).build(now)
+}
+
+/// Detect the primary non-loopback IPv4 address using a route-table UDP probe
+/// (no packets are actually transmitted on the wire).
+pub fn detect_local_ipv4() -> Ipv4Addr {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("1.1.1.1:80").is_ok()
+        && let Ok(addr) = sock.local_addr()
+        && let IpAddr::V4(v4) = addr.ip()
+        && !v4.is_loopback()
+        && !v4.is_unspecified()
+    {
+        return v4;
+    }
+    Ipv4Addr::LOCALHOST
 }
 
 #[cfg(test)]

@@ -36,9 +36,10 @@ fn main() {
     let mut runtime = EdgeRuntime::bind(cfg.clone()).expect("failed to bind edge-node");
 
     println!(
-        "[edge-node] WHEP HTTP: http://{}/whep/{{stream_id}} | viewer UDP: {} | relay UDP: {} | origin: {}",
+        "[edge-node] WHEP HTTP: http://{}/whep/{{stream_id}} | viewer UDP: {} (ICE candidate: {}) | relay UDP: {} | origin: {}",
         runtime.http_addr().unwrap(),
         runtime.viewer_udp_addr().unwrap(),
+        runtime.public_udp_addr(),
         runtime.relay_udp_addr().unwrap(),
         cfg.origin_relay_addr
     );

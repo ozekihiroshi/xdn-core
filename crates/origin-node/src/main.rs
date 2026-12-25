@@ -53,9 +53,10 @@ fn main() {
     let mut runtime = OriginRuntime::bind(cfg.clone()).expect("failed to bind origin-node");
 
     println!(
-        "[origin-node] WHIP HTTP: http://{}/whip/{{stream_id}} | ingest UDP: {} | relay UDP: {} | edges: {:?}",
+        "[origin-node] WHIP HTTP: http://{}/whip/{{stream_id}} | ingest UDP: {} (ICE candidate: {}) | relay UDP: {} | edges: {:?}",
         runtime.http_addr().unwrap(),
         runtime.ingest_udp_addr().unwrap(),
+        runtime.public_udp_addr(),
         runtime.relay_udp_addr().unwrap(),
         cfg.edges
     );

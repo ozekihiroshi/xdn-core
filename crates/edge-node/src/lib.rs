@@ -12,7 +12,9 @@ use core_router::{
     CoreMetrics, ForwardTable, FrameReassembler, KeyframeKind, PliAggregator, StreamId, Target,
     UpstreamAction, ViewerId, encode_pli,
 };
-use node_kit::{SignalingConfig, SignalingHandler, SignalingServer, build_fixed_rtc};
+use node_kit::{
+    SignalingConfig, SignalingHandler, SignalingServer, build_server_rtc, detect_local_ipv4,
+};
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
 use str0m::media::{Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt};
@@ -36,7 +38,7 @@ impl Default for EdgeConfig {
     fn default() -> Self {
         Self {
             http_bind: "127.0.0.1:8081".parse().unwrap(),
-            viewer_udp_bind: "127.0.0.1:11000".parse().unwrap(),
+            viewer_udp_bind: "0.0.0.0:11000".parse().unwrap(),
             public_udp_addr: None,
             relay_udp_bind: "127.0.0.1:11001".parse().unwrap(),
             origin_relay_addr: "127.0.0.1:10001".parse().unwrap(),
@@ -80,7 +82,7 @@ impl EdgeState {
         offer_sdp: &str,
         now: Instant,
     ) -> Result<(u64, String), String> {
-        let mut rtc = build_fixed_rtc(now);
+        let mut rtc = build_server_rtc(now);
         let candidate = Candidate::host(self.public_udp_addr, "udp")
             .map_err(|e| format!("invalid host candidate: {e}"))?;
         rtc.add_local_candidate(candidate);
@@ -190,6 +192,7 @@ impl EdgeState {
                         }
                     }
                     Event::Connected => {
+                        eprintln!("[edge-node] viewer {} connected", viewer_id.0);
                         let mut trigger_initial_pli = None;
                         if let Some(session) = self.viewers.get_mut(&viewer_id) {
                             session.connected = true;
@@ -228,10 +231,9 @@ impl EdgeState {
     }
 
     fn handle_viewer_datagram(&mut self, raw: &[u8], src: SocketAddr, now: Instant) {
-        let Ok(local) = self.viewer_sock.local_addr() else {
-            return;
-        };
-        let Ok(receive) = Receive::new(Protocol::Udp, src, local, raw) else {
+        // Use the advertised candidate address as `destination` so `str0m` matches
+        // incoming packets even when the socket is bound to `0.0.0.0`.
+        let Ok(receive) = Receive::new(Protocol::Udp, src, self.public_udp_addr, raw) else {
             return;
         };
         let input = Input::Receive(now, receive);
@@ -360,7 +362,14 @@ impl EdgeRuntime {
     pub fn bind(config: EdgeConfig) -> io::Result<Self> {
         let viewer_sock = UdpSocket::bind(config.viewer_udp_bind)?;
         viewer_sock.set_nonblocking(true)?;
-        let public_udp_addr = config.public_udp_addr.unwrap_or(viewer_sock.local_addr()?);
+        let bound_viewer = viewer_sock.local_addr()?;
+        let public_udp_addr = config.public_udp_addr.unwrap_or_else(|| {
+            if bound_viewer.ip().is_unspecified() {
+                SocketAddr::from((detect_local_ipv4(), bound_viewer.port()))
+            } else {
+                bound_viewer
+            }
+        });
 
         let relay_sock = UdpSocket::bind(config.relay_udp_bind)?;
         relay_sock.set_nonblocking(true)?;
@@ -397,6 +406,10 @@ impl EdgeRuntime {
 
     pub fn viewer_udp_addr(&self) -> io::Result<SocketAddr> {
         self.state.viewer_sock.local_addr()
+    }
+
+    pub fn public_udp_addr(&self) -> SocketAddr {
+        self.state.public_udp_addr
     }
 
     pub fn relay_udp_addr(&self) -> io::Result<SocketAddr> {
