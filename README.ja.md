@@ -87,21 +87,41 @@ bash scripts/run-local.sh
 
 ---
 
+## 動的制御プレーン（Stream Manager 相当の最小 API）
+
+`origin-node` はクラウド非依存の最小制御 API を提供します（`XDN_BEARER_TOKEN` 設定時は Bearer 認証必須）：
+
+| メソッド & パス | 役割 |
+|---|---|
+| `GET /control/edges` | 登録済み Edge 一覧・視聴者数・総キャパシティ・`scale_out_needed` 判定を返却 |
+| `POST /control/edges` | Edge を動的登録/更新（`edge_id`, `relay_addr`, `whep_url`, `max_viewers`）し、配信中ストリームへ即接続 |
+| `POST /control/edges/{id}/heartbeat` | HTTP 経由のハートビート＆負荷更新（通常の 13B UDP ハートビート `0x03` に加えて利用可） |
+| `DELETE /control/edges/{id}` | Edge を安全に解除し、`ForwardTable` から切り離し |
+| `GET /control/route/{stream_id}` | 最も負荷率の低い Edge の `whep_endpoint` を返却（空きなし時は `503`） |
+
 ## 環境変数（すべて省略可）
 
 | ノード | 変数名 | デフォルト値 |
 |---|---|---|
 | `origin-node` | `XDN_ORIGIN_HTTP` | `127.0.0.1:8080` |
-| `origin-node` | `XDN_ORIGIN_INGEST_UDP` | `127.0.0.1:10000` |
-| `origin-node` | `XDN_ORIGIN_PUBLIC_UDP` | ingest UDP と同じ |
+| `origin-node` | `XDN_ORIGIN_INGEST_UDP` | `0.0.0.0:10000` |
+| `origin-node` | `XDN_ORIGIN_PUBLIC_UDP` | LAN IPv4 自動検出 |
 | `origin-node` | `XDN_ORIGIN_RELAY_UDP` | `127.0.0.1:10001` |
-| `origin-node` | `XDN_EDGE_ADDR` | `127.0.0.1:11001`（複数 Edge はカンマ区切り） |
+| `origin-node` | `XDN_EDGE_ADDR` | `127.0.0.1:11001`（複数 Edge はカンマ区切り、`none` で完全動的モード） |
+| `origin-node` | `XDN_EDGE_HEARTBEAT_TIMEOUT_MS` | `10000` |
+| `origin-node` | `XDN_SCALE_OUT_THRESHOLD` | `60`（%） |
+| `edge-node` | `XDN_EDGE_ID` | `1` |
 | `edge-node` | `XDN_EDGE_HTTP` | `127.0.0.1:8081` |
-| `edge-node` | `XDN_EDGE_VIEWER_UDP` | `127.0.0.1:11000` |
-| `edge-node` | `XDN_EDGE_PUBLIC_UDP` | viewer UDP と同じ |
+| `edge-node` | `XDN_EDGE_VIEWER_UDP` | `0.0.0.0:11000` |
+| `edge-node` | `XDN_EDGE_PUBLIC_UDP` | LAN IPv4 自動検出 |
 | `edge-node` | `XDN_EDGE_RELAY_UDP` | `127.0.0.1:11001` |
 | `edge-node` | `XDN_ORIGIN_RELAY_ADDR` | `127.0.0.1:10001` |
+| `edge-node` | `XDN_ORIGIN_CONTROL_HTTP` | 未設定（例 `127.0.0.1:8080` で起動時に自動登録） |
+| `edge-node` | `XDN_EDGE_PUBLIC_WHEP_URL` | `http://<http_bind>` |
+| `edge-node` | `XDN_EDGE_MAX_VIEWERS` | `500` |
+| `edge-node` | `XDN_HEARTBEAT_INTERVAL_MS` | `2000` |
 | 共通 | `XDN_BEARER_TOKEN` | 未設定（認証なし） |
+| 共通 | `XDN_DEBUG` | 未設定（`1` で ICE/UDP 詳細ログ） |
 
 ---
 
@@ -110,7 +130,9 @@ bash scripts/run-local.sh
 - [x] **Step 0**：ワークスペース雛形・設計仕様書
 - [x] **Step 1**：純 Sans I/O `core-router`（`pli` / `router` / `relay` / `metrics`）＋決定的単体テスト
 - [x] **Step 2**：`node-kit`（HTTP WHIP/WHEP＋`str0m` 固定コーデック）、`origin-node` ↔ `edge-node`、ブラウザ検証ページ、実 WebRTC E2E 結合テスト
-- [ ] **Step 3**：外部アプリ向け制御プレーン境界（認証フック、Edge 動的登録、DataChannel 同期、`mio`/epoll 化）
+- [x] **Step 3-1**：動的制御プレーン（`EdgeRegistry`・`/control/edges`・`/control/route/{id}`・13B UDP ハートビート＆失効自動退去）
+- [ ] **Step 3-2**：映像同期 WebRTC DataChannel ファンアウト
+- [ ] **Step 3-3**：`mio` イベント駆動ループ化（固定 sleep 廃止・最短起床）
 
 ## ライセンス
 

@@ -1,6 +1,7 @@
 //! Origin node runtime: ingests WHIP streams via `str0m`, fragments frames
-//! into MTU-safe relay datagrams for subscribed downstream Edges, and applies
-//! 2nd-stage PLI aggregation before requesting keyframes from publishers.
+//! into MTU-safe relay datagrams for subscribed downstream Edges, runs 2nd-stage
+//! PLI aggregation, and exposes a minimal Stream Manager control plane for
+//! dynamic Edge registration, heartbeat expiry, and least-loaded viewer routing.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
@@ -8,12 +9,13 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use core_router::{
-    CoreMetrics, EdgeId, ForwardTable, FrameReassembler, PliAggregator, StreamId, Target,
-    UpstreamAction, decode_pli, fragment_media_frame,
+    CoreMetrics, EdgeId, EdgeRegistry, ForwardTable, FrameReassembler, PliAggregator,
+    RegistryMetrics, StreamId, Target, UpstreamAction, decode_heartbeat, decode_pli,
+    fragment_media_frame,
 };
 use node_kit::{
     SignalingConfig, SignalingHandler, SignalingServer, build_server_rtc, detect_local_ipv4,
-    is_h264_keyframe,
+    is_h264_keyframe, json_escape, json_get_str, json_get_u64,
 };
 use str0m::change::SdpOffer;
 use str0m::media::{KeyframeRequestKind, MediaData, MediaKind, Mid};
@@ -25,11 +27,16 @@ pub struct OriginConfig {
     pub http_bind: SocketAddr,
     pub ingest_udp_bind: SocketAddr,
     /// Optional public UDP address advertised in SDP ICE host candidates.
-    /// Defaults to `ingest_udp_bind` (or the OS-assigned local_addr if port 0).
+    /// Defaults to `ingest_udp_bind` (or auto-detected LAN IPv4 when bound to `0.0.0.0`).
     pub public_udp_addr: Option<SocketAddr>,
     pub relay_udp_bind: SocketAddr,
+    /// Static/pinned downstream Edges pre-registered on startup.
     pub edges: Vec<(EdgeId, SocketAddr)>,
     pub pli_cooldown: Duration,
+    /// Heartbeat expiry timeout for dynamically registered Edges.
+    pub edge_heartbeat_timeout: Duration,
+    /// Cluster utilization threshold (0..=100) reported as `scale_out_needed`.
+    pub scale_out_threshold_percent: u8,
     pub bearer_token: Option<String>,
 }
 
@@ -42,6 +49,8 @@ impl Default for OriginConfig {
             relay_udp_bind: "127.0.0.1:10001".parse().unwrap(),
             edges: vec![(EdgeId(1), "127.0.0.1:11001".parse().unwrap())],
             pli_cooldown: Duration::from_millis(200),
+            edge_heartbeat_timeout: Duration::from_secs(10),
+            scale_out_threshold_percent: 60,
             bearer_token: None,
         }
     }
@@ -62,7 +71,8 @@ struct OriginState {
     next_session_id: u64,
     publishers: HashMap<StreamId, PublisherSession>,
     addr_to_stream: HashMap<SocketAddr, StreamId>,
-    edges: HashMap<EdgeId, SocketAddr>,
+    registry: EdgeRegistry,
+    scale_out_threshold_percent: u8,
     routes: ForwardTable,
     pli: PliAggregator,
     /// Unused on Origin, kept only so `CoreMetrics::snapshot` reports a uniform schema.
@@ -75,6 +85,40 @@ struct OriginState {
 }
 
 impl OriginState {
+    fn attach_edge_to_active_streams(&mut self, edge_id: EdgeId) -> usize {
+        let streams: Vec<StreamId> = self.publishers.keys().copied().collect();
+        let count = streams.len();
+        for stream in streams {
+            self.routes
+                .subscribe(stream, Target::DownstreamEdge(edge_id));
+        }
+        count
+    }
+
+    fn register_dynamic_edge(
+        &mut self,
+        edge_id: EdgeId,
+        relay_addr: SocketAddr,
+        public_whep_base: Option<String>,
+        max_viewers: u32,
+        now: Instant,
+    ) -> (bool, usize) {
+        let is_new = self
+            .registry
+            .register(edge_id, relay_addr, public_whep_base, max_viewers, now);
+        let attached = self.attach_edge_to_active_streams(edge_id);
+        (is_new, attached)
+    }
+
+    fn deregister_edge(&mut self, edge_id: EdgeId) -> bool {
+        let removed = self.registry.deregister(edge_id).is_some();
+        if removed {
+            self.routes
+                .remove_target_from_all(Target::DownstreamEdge(edge_id));
+        }
+        removed
+    }
+
     fn accept_whip_offer(
         &mut self,
         stream: StreamId,
@@ -110,9 +154,11 @@ impl OriginState {
             },
         );
 
-        // Automatically attach all configured downstream Edges to this stream.
-        for &edge_id in self.edges.keys() {
-            self.routes.subscribe(stream, Target::DownstreamEdge(edge_id));
+        // Attach all currently registered downstream Edges to this stream.
+        let edge_ids: Vec<EdgeId> = self.registry.edges().iter().map(|e| e.edge_id).collect();
+        for edge_id in edge_ids {
+            self.routes
+                .subscribe(stream, Target::DownstreamEdge(edge_id));
         }
 
         // Initial drain captures `Event::MediaAdded` so video_mid / audio_mid are known immediately.
@@ -125,7 +171,12 @@ impl OriginState {
                 stream.0, session_id, self.public_udp_addr
             );
             for line in answer_sdp.lines() {
-                if line.starts_with("a=candidate:") || line.starts_with("a=ice-") || line.starts_with("m=") || line.starts_with("a=rtpmap:") || line.starts_with("a=fmtp:") {
+                if line.starts_with("a=candidate:")
+                    || line.starts_with("a=ice-")
+                    || line.starts_with("m=")
+                    || line.starts_with("a=rtpmap:")
+                    || line.starts_with("a=fmtp:")
+                {
                     eprintln!("[origin-node][debug] answer: {line}");
                 }
             }
@@ -178,9 +229,9 @@ impl OriginState {
         for pkt in &datagrams {
             self.routes.fanout_each(stream, pkt, |target, shared| {
                 if let Target::DownstreamEdge(edge_id) = target
-                    && let Some(&edge_addr) = self.edges.get(&edge_id)
+                    && let Some(edge_info) = self.registry.get(edge_id)
                 {
-                    let _ = self.relay_sock.send_to(&shared, edge_addr);
+                    let _ = self.relay_sock.send_to(&shared, edge_info.relay_addr);
                     self.datagrams_relayed += 1;
                 }
             });
@@ -257,7 +308,10 @@ impl OriginState {
             Err(err) => {
                 if self.debug && self.udp_rx_logged < 10 {
                     self.udp_rx_logged += 1;
-                    eprintln!("[origin-node][debug] Receive::new err from {src} ({}B): {err}", raw.len());
+                    eprintln!(
+                        "[origin-node][debug] Receive::new err from {src} ({}B): {err}",
+                        raw.len()
+                    );
                 }
                 return;
             }
@@ -299,13 +353,63 @@ impl OriginState {
     }
 
     fn handle_edge_packet(&mut self, raw: &[u8], now: Instant) {
-        let Some(stream) = decode_pli(raw) else {
+        if let Some(stream) = decode_pli(raw) {
+            if let UpstreamAction::EmitPli { stream } = self.pli.on_pli_request(stream, now) {
+                self.request_publisher_keyframe(stream);
+                let _ = self.drain_publisher(stream);
+            }
             return;
-        };
-        if let UpstreamAction::EmitPli { stream } = self.pli.on_pli_request(stream, now) {
-            self.request_publisher_keyframe(stream);
-            let _ = self.drain_publisher(stream);
         }
+
+        if let Some(hb) = decode_heartbeat(raw) {
+            let updated =
+                self.registry
+                    .heartbeat(hb.edge_id, hb.active_viewers, Some(hb.max_viewers), now);
+            if !updated && self.debug {
+                eprintln!(
+                    "[origin-node][debug] ignored UDP heartbeat from unregistered edge {}",
+                    hb.edge_id.0
+                );
+            }
+        }
+    }
+
+    fn edges_json(&self) -> String {
+        let rm = self.registry.metrics();
+        let scale_out = self
+            .registry
+            .scale_out_needed(self.scale_out_threshold_percent);
+        let items: Vec<String> = self
+            .registry
+            .edges()
+            .into_iter()
+            .map(|e| {
+                let whep = match &e.public_whep_base {
+                    Some(u) => format!("\"{}\"", json_escape(u)),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"edge_id\":{},\"relay_addr\":\"{}\",\"whep_url\":{},\"active_viewers\":{},\"max_viewers\":{},\"pinned\":{}}}",
+                    e.edge_id.0,
+                    e.relay_addr,
+                    whep,
+                    e.active_viewers,
+                    e.max_viewers,
+                    e.pinned
+                )
+            })
+            .collect();
+
+        format!(
+            "{{\"active_edges\":{},\"total_viewers\":{},\"total_capacity\":{},\"scale_out_needed\":{},\"heartbeats_received\":{},\"edges_expired\":{},\"edges\":[{}]}}",
+            rm.active_edges,
+            rm.total_viewers,
+            rm.total_capacity,
+            scale_out,
+            rm.heartbeats_received,
+            rm.edges_expired,
+            items.join(",")
+        )
     }
 }
 
@@ -328,11 +432,20 @@ impl SignalingHandler for OriginState {
 
     fn metrics_json(&self) -> String {
         let m = CoreMetrics::snapshot(&self.pli, &self.dummy_reassembler, &self.routes);
+        let rm = self.registry.metrics();
+        let scale_out = self
+            .registry
+            .scale_out_needed(self.scale_out_threshold_percent);
         format!(
-            "{{\"node\":\"origin\",\"publishers\":{},\"active_streams\":{},\"active_targets\":{},\"frames_fragmented\":{},\"datagrams_relayed\":{},\"frames_dropped_too_large\":{},\"pli_received\":{},\"pli_emitted\":{},\"pli_suppressed\":{}}}",
+            "{{\"node\":\"origin\",\"publishers\":{},\"active_streams\":{},\"active_targets\":{},\"active_edges\":{},\"total_edge_viewers\":{},\"total_edge_capacity\":{},\"edges_expired\":{},\"scale_out_needed\":{},\"frames_fragmented\":{},\"datagrams_relayed\":{},\"frames_dropped_too_large\":{},\"pli_received\":{},\"pli_emitted\":{},\"pli_suppressed\":{}}}",
             self.publishers.len(),
             m.active_streams,
             m.active_targets,
+            rm.active_edges,
+            rm.total_viewers,
+            rm.total_capacity,
+            rm.edges_expired,
+            scale_out,
             self.frames_fragmented,
             self.datagrams_relayed,
             self.frames_dropped_too_large,
@@ -340,6 +453,168 @@ impl SignalingHandler for OriginState {
             m.pli.emitted,
             m.pli.suppressed,
         )
+    }
+
+    fn on_control(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Option<(u16, &'static str, String)> {
+        let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let now = Instant::now();
+
+        match (method, segs.as_slice()) {
+            ("GET", ["control", "edges"]) => Some((200, "OK", self.edges_json())),
+
+            ("POST", ["control", "edges"]) => {
+                let Some(edge_num) = json_get_u64(body, "edge_id").and_then(|v| u32::try_from(v).ok())
+                else {
+                    return Some((
+                        400,
+                        "Bad Request",
+                        "{\"error\":\"missing or invalid edge_id\"}".to_string(),
+                    ));
+                };
+                let Some(relay_addr) = json_get_str(body, "relay_addr")
+                    .and_then(|s| s.parse::<SocketAddr>().ok())
+                else {
+                    return Some((
+                        400,
+                        "Bad Request",
+                        "{\"error\":\"missing or invalid relay_addr\"}".to_string(),
+                    ));
+                };
+                let whep_url = json_get_str(body, "whep_url");
+                let max_viewers = json_get_u64(body, "max_viewers")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(500);
+
+                let (is_new, attached) = self.register_dynamic_edge(
+                    EdgeId(edge_num),
+                    relay_addr,
+                    whep_url,
+                    max_viewers,
+                    now,
+                );
+                let (status, reason) = if is_new {
+                    (201, "Created")
+                } else {
+                    (200, "OK")
+                };
+                Some((
+                    status,
+                    reason,
+                    format!(
+                        "{{\"edge_id\":{},\"status\":\"registered\",\"active_streams_attached\":{}}}",
+                        edge_num, attached
+                    ),
+                ))
+            }
+
+            ("POST", ["control", "edges", id_str, "heartbeat"]) => {
+                let Ok(edge_num) = id_str.parse::<u32>() else {
+                    return Some((
+                        400,
+                        "Bad Request",
+                        "{\"error\":\"invalid edge_id\"}".to_string(),
+                    ));
+                };
+                let active_viewers = json_get_u64(body, "active_viewers")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let max_viewers =
+                    json_get_u64(body, "max_viewers").and_then(|v| u32::try_from(v).ok());
+
+                if self
+                    .registry
+                    .heartbeat(EdgeId(edge_num), active_viewers, max_viewers, now)
+                {
+                    Some((200, "OK", format!("{{\"edge_id\":{},\"status\":\"ok\"}}", edge_num)))
+                } else {
+                    Some((
+                        404,
+                        "Not Found",
+                        "{\"error\":\"edge not registered\"}".to_string(),
+                    ))
+                }
+            }
+
+            ("DELETE", ["control", "edges", id_str]) => {
+                let Ok(edge_num) = id_str.parse::<u32>() else {
+                    return Some((
+                        400,
+                        "Bad Request",
+                        "{\"error\":\"invalid edge_id\"}".to_string(),
+                    ));
+                };
+                if self.deregister_edge(EdgeId(edge_num)) {
+                    Some((
+                        200,
+                        "OK",
+                        format!("{{\"edge_id\":{},\"status\":\"deregistered\"}}", edge_num),
+                    ))
+                } else {
+                    Some((
+                        404,
+                        "Not Found",
+                        "{\"error\":\"edge not found\"}".to_string(),
+                    ))
+                }
+            }
+
+            ("GET", ["control", "route", stream_str]) => {
+                let Ok(stream_num) = stream_str.parse::<u64>() else {
+                    return Some((
+                        400,
+                        "Bad Request",
+                        "{\"error\":\"invalid stream_id\"}".to_string(),
+                    ));
+                };
+                let scale_out = self
+                    .registry
+                    .scale_out_needed(self.scale_out_threshold_percent);
+                let Some(edge) = self.registry.select_best_edge() else {
+                    return Some((
+                        503,
+                        "Service Unavailable",
+                        format!(
+                            "{{\"error\":\"no edge with available capacity\",\"scale_out_needed\":{}}}",
+                            scale_out
+                        ),
+                    ));
+                };
+                let whep_url = match &edge.public_whep_base {
+                    Some(u) => format!("\"{}\"", json_escape(u)),
+                    None => "null".to_string(),
+                };
+                let whep_endpoint = match &edge.public_whep_base {
+                    Some(u) => format!(
+                        "\"{}/whep/{}\"",
+                        json_escape(u.trim_end_matches('/')),
+                        stream_num
+                    ),
+                    None => "null".to_string(),
+                };
+                Some((
+                    200,
+                    "OK",
+                    format!(
+                        "{{\"stream_id\":{},\"edge_id\":{},\"relay_addr\":\"{}\",\"whep_url\":{},\"whep_endpoint\":{},\"active_viewers\":{},\"max_viewers\":{},\"scale_out_needed\":{}}}",
+                        stream_num,
+                        edge.edge_id.0,
+                        edge.relay_addr,
+                        whep_url,
+                        whep_endpoint,
+                        edge.active_viewers,
+                        edge.max_viewers,
+                        scale_out
+                    ),
+                ))
+            }
+
+            _ => None,
+        }
     }
 }
 
@@ -372,7 +647,11 @@ impl OriginRuntime {
                 .with_index_html(include_str!("../../../web/whip-test.html")),
         )?;
 
-        let edges: HashMap<EdgeId, SocketAddr> = config.edges.into_iter().collect();
+        let now = Instant::now();
+        let mut registry = EdgeRegistry::new(config.edge_heartbeat_timeout);
+        for (edge_id, relay_addr) in config.edges {
+            registry.register_pinned(edge_id, relay_addr, None, 500, now);
+        }
 
         Ok(Self {
             signaling,
@@ -383,7 +662,8 @@ impl OriginRuntime {
                 next_session_id: 0,
                 publishers: HashMap::new(),
                 addr_to_stream: HashMap::new(),
-                edges,
+                registry,
+                scale_out_threshold_percent: config.scale_out_threshold_percent,
                 routes: ForwardTable::new(),
                 pli: PliAggregator::new(config.pli_cooldown),
                 dummy_reassembler: FrameReassembler::new(Duration::from_millis(150)),
@@ -413,15 +693,16 @@ impl OriginRuntime {
         self.state.relay_sock.local_addr()
     }
 
-    /// Dynamically register or update a downstream Edge relay endpoint.
+    /// Register or update a statically pinned downstream Edge relay endpoint.
     pub fn register_edge(&mut self, edge_id: EdgeId, relay_addr: SocketAddr) {
-        self.state.edges.insert(edge_id, relay_addr);
-        let streams: Vec<StreamId> = self.state.publishers.keys().copied().collect();
-        for stream in streams {
-            self.state
-                .routes
-                .subscribe(stream, Target::DownstreamEdge(edge_id));
-        }
+        self.state
+            .registry
+            .register_pinned(edge_id, relay_addr, None, 500, Instant::now());
+        self.state.attach_edge_to_active_streams(edge_id);
+    }
+
+    pub fn registry_metrics(&self) -> RegistryMetrics {
+        self.state.registry.metrics()
     }
 
     pub fn metrics(&self) -> CoreMetrics {
@@ -436,12 +717,12 @@ impl OriginRuntime {
         self.state.frames_fragmented
     }
 
-    /// Execute one non-blocking tick of signaling, relay PLI, ingest UDP, and timers.
+    /// Execute one non-blocking tick of signaling, relay PLI/heartbeats, ingest UDP, and timers.
     pub fn step(&mut self, now: Instant) {
-        // 1) Non-blocking HTTP WHIP signaling
+        // 1) Non-blocking HTTP WHIP signaling + /control/* plane
         self.signaling.poll(&mut self.state);
 
-        // 2) Upstream PLI requests from downstream Edges
+        // 2) Upstream PLI requests & 13B UDP heartbeats from downstream Edges
         loop {
             match self.state.relay_sock.recv(&mut self.recv_buf) {
                 Ok(n) => {
@@ -492,6 +773,17 @@ impl OriginRuntime {
                 self.state.request_publisher_keyframe(stream);
                 let _ = self.state.drain_publisher(stream);
             }
+        }
+
+        // 6) Evict expired dynamic Edges and remove them from the fanout table
+        for expired_edge in self.state.registry.evict_expired(now) {
+            self.state
+                .routes
+                .remove_target_from_all(Target::DownstreamEdge(expired_edge));
+            eprintln!(
+                "[origin-node] evicted expired edge {} (heartbeat timeout)",
+                expired_edge.0
+            );
         }
     }
 

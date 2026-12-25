@@ -149,7 +149,7 @@ fn end_to_end_whip_origin_relay_edge_whep_media_and_pli() {
         relay_udp_bind: "127.0.0.1:0".parse().unwrap(),
         edges: Vec::new(),
         pli_cooldown: Duration::from_millis(50),
-        bearer_token: None,
+        ..OriginConfig::default()
     })
     .expect("bind origin");
 
@@ -161,7 +161,7 @@ fn end_to_end_whip_origin_relay_edge_whep_media_and_pli() {
         origin_relay_addr: origin.relay_udp_addr().unwrap(),
         pli_cooldown: Duration::from_millis(50),
         reassembly_max_age: Duration::from_millis(200),
-        bearer_token: None,
+        ..EdgeConfig::default()
     })
     .expect("bind edge");
 

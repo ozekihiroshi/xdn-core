@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_router::{
-    CoreMetrics, ForwardTable, FrameReassembler, KeyframeKind, PliAggregator, StreamId, Target,
-    UpstreamAction, ViewerId, encode_pli,
+    CoreMetrics, EdgeId, ForwardTable, FrameReassembler, KeyframeKind, PliAggregator, StreamId,
+    Target, UpstreamAction, ViewerId, encode_heartbeat, encode_pli,
 };
 use node_kit::{
     SignalingConfig, SignalingHandler, SignalingServer, build_server_rtc, detect_local_ipv4,
+    json_escape, send_control_request,
 };
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
@@ -23,12 +24,20 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 #[derive(Debug, Clone)]
 pub struct EdgeConfig {
+    pub edge_id: EdgeId,
     pub http_bind: SocketAddr,
     pub viewer_udp_bind: SocketAddr,
     /// Optional public UDP address advertised in SDP ICE host candidates.
     pub public_udp_addr: Option<SocketAddr>,
     pub relay_udp_bind: SocketAddr,
     pub origin_relay_addr: SocketAddr,
+    /// Optional Origin control-plane HTTP address for automatic self-registration
+    /// (`POST /control/edges`) and deregistration (`DELETE /control/edges/{id}`).
+    pub origin_control_http: Option<SocketAddr>,
+    /// Public WHEP base URL reported to Origin (e.g. `http://127.0.0.1:8081`).
+    pub public_whep_base: Option<String>,
+    pub max_viewers: u32,
+    pub heartbeat_interval: Duration,
     pub pli_cooldown: Duration,
     pub reassembly_max_age: Duration,
     pub bearer_token: Option<String>,
@@ -37,11 +46,16 @@ pub struct EdgeConfig {
 impl Default for EdgeConfig {
     fn default() -> Self {
         Self {
+            edge_id: EdgeId(1),
             http_bind: "127.0.0.1:8081".parse().unwrap(),
             viewer_udp_bind: "0.0.0.0:11000".parse().unwrap(),
             public_udp_addr: None,
             relay_udp_bind: "127.0.0.1:11001".parse().unwrap(),
             origin_relay_addr: "127.0.0.1:10001".parse().unwrap(),
+            origin_control_http: None,
+            public_whep_base: None,
+            max_viewers: 500,
+            heartbeat_interval: Duration::from_secs(2),
             pli_cooldown: Duration::from_millis(200),
             reassembly_max_age: Duration::from_millis(150),
             bearer_token: None,
@@ -396,6 +410,13 @@ impl SignalingHandler for EdgeState {
 }
 
 pub struct EdgeRuntime {
+    edge_id: EdgeId,
+    max_viewers: u32,
+    public_whep_base: String,
+    origin_control_http: Option<SocketAddr>,
+    bearer_token: Option<String>,
+    heartbeat_interval: Duration,
+    last_heartbeat_sent: Option<Instant>,
     signaling: SignalingServer,
     state: EdgeState,
     recv_buf: Vec<u8>,
@@ -420,11 +441,22 @@ impl EdgeRuntime {
         let signaling = SignalingServer::bind(
             config.http_bind,
             SignalingConfig::new("whep")
-                .with_bearer_token(config.bearer_token)
+                .with_bearer_token(config.bearer_token.clone())
                 .with_index_html(include_str!("../../../web/whep-test.html")),
         )?;
+        let bound_http = signaling.local_addr()?;
+        let public_whep_base = config
+            .public_whep_base
+            .unwrap_or_else(|| format!("http://{bound_http}"));
 
         Ok(Self {
+            edge_id: config.edge_id,
+            max_viewers: config.max_viewers,
+            public_whep_base,
+            origin_control_http: config.origin_control_http,
+            bearer_token: config.bearer_token,
+            heartbeat_interval: config.heartbeat_interval,
+            last_heartbeat_sent: None,
             signaling,
             state: EdgeState {
                 viewer_sock,
@@ -443,6 +475,62 @@ impl EdgeRuntime {
             },
             recv_buf: vec![0u8; 4096],
         })
+    }
+
+    pub fn edge_id(&self) -> EdgeId {
+        self.edge_id
+    }
+
+    /// Register this Edge dynamically with Origin's `/control/edges` HTTP API.
+    pub fn register_with_origin(&mut self) -> io::Result<bool> {
+        let Some(control_addr) = self.origin_control_http else {
+            return Ok(false);
+        };
+        let relay_addr = self.relay_udp_addr()?;
+        let body = format!(
+            "{{\"edge_id\":{},\"relay_addr\":\"{}\",\"whep_url\":\"{}\",\"max_viewers\":{}}}",
+            self.edge_id.0,
+            relay_addr,
+            json_escape(&self.public_whep_base),
+            self.max_viewers
+        );
+        let reply = send_control_request(
+            control_addr,
+            "POST",
+            "/control/edges",
+            self.bearer_token.as_deref(),
+            Some(&body),
+            Duration::from_secs(2),
+        )?;
+        Ok(reply.status == 200 || reply.status == 201)
+    }
+
+    /// Gracefully deregister this Edge from Origin's `/control/edges/{edge_id}` API.
+    pub fn deregister_from_origin(&self) -> io::Result<bool> {
+        let Some(control_addr) = self.origin_control_http else {
+            return Ok(false);
+        };
+        let path = format!("/control/edges/{}", self.edge_id.0);
+        let reply = send_control_request(
+            control_addr,
+            "DELETE",
+            &path,
+            self.bearer_token.as_deref(),
+            None,
+            Duration::from_secs(2),
+        )?;
+        Ok(reply.status == 200)
+    }
+
+    /// Send one 13-byte UDP heartbeat reporting current viewer load to Origin.
+    pub fn send_heartbeat(&mut self, now: Instant) {
+        let active_viewers = u32::try_from(self.state.viewers.len()).unwrap_or(u32::MAX);
+        let pkt = encode_heartbeat(self.edge_id, active_viewers, self.max_viewers);
+        let _ = self
+            .state
+            .relay_sock
+            .send_to(&pkt, self.state.origin_relay_addr);
+        self.last_heartbeat_sent = Some(now);
     }
 
     pub fn http_addr(&self) -> io::Result<SocketAddr> {
@@ -532,6 +620,15 @@ impl EdgeRuntime {
             if let UpstreamAction::EmitPli { stream } = action {
                 self.state.send_upstream_pli(stream);
             }
+        }
+
+        // 7) Periodic 13-byte UDP heartbeat to Origin (keeps dynamic registration alive
+        //    and reports active viewer load for least-loaded routing).
+        let due_hb = self.last_heartbeat_sent.is_none_or(|last| {
+            now.saturating_duration_since(last) >= self.heartbeat_interval
+        });
+        if due_hb {
+            self.send_heartbeat(now);
         }
     }
 

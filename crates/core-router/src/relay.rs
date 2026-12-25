@@ -7,6 +7,8 @@
 //! - Media fragment (Origin -> Edge, 28B header + <= 1172B chunk = <= 1200B):
 //!   `[type=0x02 (1B)][flags (1B)][stream_id (8B BE)][rtp_ts (8B BE)]`
 //!   `[clock_rate (4B BE)][frame_seq (4B BE)][frag_idx (1B)][frag_cnt (1B)][chunk...]`
+//! - Edge Heartbeat (Edge -> Origin, 13 bytes):
+//!   `[type=0x03 (1B)][edge_id (4B BE)][active_viewers (4B BE)][max_viewers (4B BE)]`
 
 use std::collections::HashMap;
 use std::fmt;
@@ -14,15 +16,17 @@ use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::pli::StreamId;
+use crate::pli::{EdgeId, StreamId};
 
 pub const RELAY_TYPE_PLI: u8 = 0x01;
 pub const RELAY_TYPE_MEDIA: u8 = 0x02;
+pub const RELAY_TYPE_HEARTBEAT: u8 = 0x03;
 
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_VIDEO: u8 = 0x02;
 
 pub const PLI_PACKET_LEN: usize = 9;
+pub const HEARTBEAT_PACKET_LEN: usize = 13;
 pub const MEDIA_HEADER_LEN: usize = 28;
 
 /// Safe UDP payload ceiling accounting for IPv4/IPv6 + UDP + tunnel headers.
@@ -49,6 +53,43 @@ pub fn decode_pli(raw: &[u8]) -> Option<StreamId> {
     }
     let id = u64::from_be_bytes(raw[1..9].try_into().ok()?);
     Some(StreamId(id))
+}
+
+/// Decoded Edge -> Origin UDP heartbeat payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeHeartbeat {
+    pub edge_id: EdgeId,
+    pub active_viewers: u32,
+    pub max_viewers: u32,
+}
+
+/// Encode an Edge -> Origin UDP heartbeat packet (fixed 13 bytes).
+pub fn encode_heartbeat(
+    edge_id: EdgeId,
+    active_viewers: u32,
+    max_viewers: u32,
+) -> [u8; HEARTBEAT_PACKET_LEN] {
+    let mut pkt = [0u8; HEARTBEAT_PACKET_LEN];
+    pkt[0] = RELAY_TYPE_HEARTBEAT;
+    pkt[1..5].copy_from_slice(&edge_id.0.to_be_bytes());
+    pkt[5..9].copy_from_slice(&active_viewers.to_be_bytes());
+    pkt[9..13].copy_from_slice(&max_viewers.to_be_bytes());
+    pkt
+}
+
+/// Decode an Edge -> Origin UDP heartbeat packet.
+pub fn decode_heartbeat(raw: &[u8]) -> Option<EdgeHeartbeat> {
+    if raw.len() != HEARTBEAT_PACKET_LEN || raw[0] != RELAY_TYPE_HEARTBEAT {
+        return None;
+    }
+    let edge_id = EdgeId(u32::from_be_bytes(raw[1..5].try_into().ok()?));
+    let active_viewers = u32::from_be_bytes(raw[5..9].try_into().ok()?);
+    let max_viewers = u32::from_be_bytes(raw[9..13].try_into().ok()?);
+    Some(EdgeHeartbeat {
+        edge_id,
+        active_viewers,
+        max_viewers,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -621,5 +662,24 @@ mod tests {
         assert_eq!(pkts.len(), 1);
         let frame = reassembler.push_datagram(&pkts[0], now).expect("empty fast path");
         assert!(frame.payload.is_empty());
+    }
+
+    #[test]
+    fn heartbeat_encode_decode_roundtrip_and_invalid_inputs() {
+        let pkt = encode_heartbeat(EdgeId(42), 123, 500);
+        assert_eq!(pkt.len(), HEARTBEAT_PACKET_LEN);
+        assert_eq!(
+            decode_heartbeat(&pkt),
+            Some(EdgeHeartbeat {
+                edge_id: EdgeId(42),
+                active_viewers: 123,
+                max_viewers: 500,
+            })
+        );
+
+        let mut wrong_type = pkt;
+        wrong_type[0] = RELAY_TYPE_PLI;
+        assert_eq!(decode_heartbeat(&wrong_type), None);
+        assert_eq!(decode_heartbeat(&pkt[..12]), None);
     }
 }

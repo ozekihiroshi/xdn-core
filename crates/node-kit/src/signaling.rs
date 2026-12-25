@@ -62,6 +62,17 @@ pub trait SignalingHandler {
     fn metrics_json(&self) -> String {
         "{\"status\":\"ok\"}".to_string()
     }
+
+    /// Optional control-plane hook for `/control/*` routes (authenticated via Bearer token if set).
+    /// Return `Some((http_status, reason_phrase, json_body))` to handle the request.
+    fn on_control(
+        &mut self,
+        _method: &str,
+        _path: &str,
+        _body: &str,
+    ) -> Option<(u16, &'static str, String)> {
+        None
+    }
 }
 
 pub struct SignalingServer {
@@ -136,6 +147,14 @@ impl SignalingServer {
 
         if !self.is_authorized(&req.authorization) {
             let _ = write_response(stream, 401, "Unauthorized", "text/plain", None, "unauthorized");
+            return;
+        }
+
+        if path.starts_with("/control")
+            && let Some((status, reason, body)) =
+                handler.on_control(&req.method, path, &req.body)
+        {
+            let _ = write_response(stream, status, reason, "application/json", None, &body);
             return;
         }
 

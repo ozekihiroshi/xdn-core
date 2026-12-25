@@ -73,6 +73,17 @@ Origin ↔ Edge 間はブラウザ互換の重いネゴシエーションを避�
 - **サイズ上限**：`255 * 1,172 = 298,860 bytes` を超えるフレームは暗黙切り捨てせず `FragmentError::FrameTooLarge` を返す。
 - **欠損自動回復**：`FrameReassembler::evict_expired(now)` は破棄したフレームの `EvictedFrame { stream, frame_seq, is_video, is_keyframe }` を返す。Edge は `is_video == true` の破棄を検知したら `PliAggregator::on_pli_request(stream, now)` に流し、次のキーフレームで自動復帰する。
 
+### 3.3 Edge → Origin：ハートビート（固定 13 バイト）
+
+| Offset | Size | Field | 説明 |
+|---|---|---|---|
+| 0 | 1B | `type` | `0x03` (`RELAY_TYPE_HEARTBEAT`) |
+| 1 | 4B | `edge_id` | `u32` big-endian |
+| 5 | 4B | `active_viewers` | `u32` big-endian（現在の視聴者数） |
+| 9 | 4B | `max_viewers` | `u32` big-endian（Edge の最大収容数） |
+
+- `POST /control/edges` で動的登録された Edge は定期的に 13B UDP ハートビートを送信し、`edge_heartbeat_timeout`（既定 10 秒）を超過すると `EdgeRegistry::evict_expired` により `ForwardTable` から自動切り離しされる。
+
 ---
 
 ## 4. 2 段 PLI 集約の動作契約

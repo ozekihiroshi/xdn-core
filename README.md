@@ -61,9 +61,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 > **WSL2 tip**: If the repo lives under `/mnt/d/`, set `CARGO_TARGET_DIR="$HOME/.cache/cargo-target/xdn-core"` to build on the Linux filesystem at full speed.
 
 What `cargo test --workspace` verifies:
-- **`core-router` (25 tests)**: 10,000-viewer PLI burst collapse, 2-stage Edge → Origin PLI aggregation, keyframe cancellation, 45 KB MTU fragmentation/reassembly, out-of-order & duplicate chunks, missing-fragment timeout eviction, zero-copy `Bytes` fanout, `CoreMetrics` snapshots.
-- **`node-kit` (3 tests)**: Strict H.264 Constrained Baseline (`42e01f`, `packetization-mode=1`) + Opus codec pinning, Annex-B IDR/SPS scanner, HTTP/1.1 WHIP/WHEP `OPTIONS`/`POST`/`DELETE`/`GET /metrics` and Bearer token auth.
-- **`edge-node` E2E (`e2e_origin_edge`)**: Real `str0m` WHIP Publisher → `origin-node` → fragmented UDP relay → `edge-node` → real `str0m` WHEP Viewer over localhost ICE/DTLS/SRTP, verifying real PLI propagation back to the publisher, >MTU H.264 IDR keyframe + Opus delivery, and clean `DELETE` teardown.
+- **`core-router` (31 tests)**: 10,000-viewer PLI burst collapse, 2-stage Edge → Origin PLI aggregation, keyframe cancellation, 45 KB MTU fragmentation/reassembly, out-of-order & duplicate chunks, missing-fragment timeout eviction, zero-copy `Bytes` fanout, `EdgeRegistry` dynamic lifecycle / least-loaded routing / scale-out threshold, 13B UDP heartbeat wire format, `CoreMetrics` snapshots.
+- **`node-kit` (5 tests)**: Strict H.264 Constrained Baseline (`42e01f`, `packetization-mode=1`) + Opus codec pinning, Annex-B IDR/SPS scanner, HTTP/1.1 WHIP/WHEP `OPTIONS`/`POST`/`DELETE`/`GET /metrics` and Bearer token auth, flat JSON control helpers.
+- **`edge-node` E2E (`e2e_origin_edge` & `e2e_control_plane`)**:
+  - Real `str0m` WHIP Publisher → `origin-node` → fragmented UDP relay → `edge-node` → real `str0m` WHEP Viewer over localhost ICE/DTLS/SRTP, verifying PLI propagation, >MTU H.264 IDR keyframe + Opus delivery, and `DELETE` teardown.
+  - Multi-Edge dynamic control plane: zero static Edges on Origin, dynamic `POST /control/edges` registration of Edge 1 & Edge 2, least-loaded `GET /control/route/{id}` selection, live >MTU fanout to both Edges, Edge 2 crash simulation & automatic heartbeat-timeout eviction from `ForwardTable`, and graceful `DELETE /control/edges/{id}`.
 
 ### 2. Run Origin & Edge Locally
 
@@ -94,21 +96,41 @@ Inspect live JSON metrics anytime:
 
 ---
 
+## Dynamic Control Plane (Stream Manager API)
+
+`origin-node` exposes a minimal, cloud-agnostic control plane (protected by `XDN_BEARER_TOKEN` when set):
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /control/edges` | List active Edges, viewer counts, cluster capacity, and `scale_out_needed` flag |
+| `POST /control/edges` | Dynamically register/update an Edge (`edge_id`, `relay_addr`, `whep_url`, `max_viewers`) and attach all live streams immediately |
+| `POST /control/edges/{id}/heartbeat` | Refresh Edge liveness & viewer count over HTTP (in addition to 13B UDP heartbeats `0x03`) |
+| `DELETE /control/edges/{id}` | Gracefully deregister an Edge and detach it from `ForwardTable` |
+| `GET /control/route/{stream_id}` | Return the least-loaded active Edge's `whep_endpoint` for a viewer (`503` if cluster is full/empty) |
+
 ## Configuration (Environment Variables)
 
 | Node | Variable | Default |
 |---|---|---|
 | `origin-node` | `XDN_ORIGIN_HTTP` | `127.0.0.1:8080` |
-| `origin-node` | `XDN_ORIGIN_INGEST_UDP` | `127.0.0.1:10000` |
-| `origin-node` | `XDN_ORIGIN_PUBLIC_UDP` | same as ingest UDP |
+| `origin-node` | `XDN_ORIGIN_INGEST_UDP` | `0.0.0.0:10000` |
+| `origin-node` | `XDN_ORIGIN_PUBLIC_UDP` | auto-detected LAN IPv4 |
 | `origin-node` | `XDN_ORIGIN_RELAY_UDP` | `127.0.0.1:10001` |
-| `origin-node` | `XDN_EDGE_ADDR` | `127.0.0.1:11001` (comma-separated) |
+| `origin-node` | `XDN_EDGE_ADDR` | `127.0.0.1:11001` (comma-separated, or `none` for purely dynamic mode) |
+| `origin-node` | `XDN_EDGE_HEARTBEAT_TIMEOUT_MS` | `10000` |
+| `origin-node` | `XDN_SCALE_OUT_THRESHOLD` | `60` (%) |
+| `edge-node` | `XDN_EDGE_ID` | `1` |
 | `edge-node` | `XDN_EDGE_HTTP` | `127.0.0.1:8081` |
-| `edge-node` | `XDN_EDGE_VIEWER_UDP` | `127.0.0.1:11000` |
-| `edge-node` | `XDN_EDGE_PUBLIC_UDP` | same as viewer UDP |
+| `edge-node` | `XDN_EDGE_VIEWER_UDP` | `0.0.0.0:11000` |
+| `edge-node` | `XDN_EDGE_PUBLIC_UDP` | auto-detected LAN IPv4 |
 | `edge-node` | `XDN_EDGE_RELAY_UDP` | `127.0.0.1:11001` |
 | `edge-node` | `XDN_ORIGIN_RELAY_ADDR` | `127.0.0.1:10001` |
+| `edge-node` | `XDN_ORIGIN_CONTROL_HTTP` | unset (set e.g. `127.0.0.1:8080` to auto-register on startup) |
+| `edge-node` | `XDN_EDGE_PUBLIC_WHEP_URL` | `http://<http_bind>` |
+| `edge-node` | `XDN_EDGE_MAX_VIEWERS` | `500` |
+| `edge-node` | `XDN_HEARTBEAT_INTERVAL_MS` | `2000` |
 | Both | `XDN_BEARER_TOKEN` | unset (auth disabled) |
+| Both | `XDN_DEBUG` | unset (set `1` for ICE/UDP trace logs) |
 
 ---
 
@@ -117,7 +139,9 @@ Inspect live JSON metrics anytime:
 - [x] **Step 0**: Workspace scaffold & architecture specification
 - [x] **Step 1**: Pure Sans I/O `core-router` (`pli` / `router` / `relay` / `metrics`) + deterministic unit tests
 - [x] **Step 2**: `node-kit` (HTTP WHIP/WHEP + `str0m` fixed codec pinning), `origin-node` ↔ `edge-node`, browser test pages, and real WebRTC E2E test
-- [ ] **Step 3**: Dynamic control plane & external app adapter boundary (auth hooks, Edge auto-registration, DataChannel sync, `mio`/epoll wakeup loop)
+- [x] **Step 3-1**: Dynamic control plane (`EdgeRegistry`, `/control/edges`, `/control/route/{id}`, 13B UDP heartbeats & automatic expiry eviction)
+- [ ] **Step 3-2**: Synchronized WebRTC DataChannel fanout over the same Origin → Edge path
+- [ ] **Step 3-3**: `mio`/epoll event-driven wakeup loop replacing fixed tick sleep
 
 ## License
 
