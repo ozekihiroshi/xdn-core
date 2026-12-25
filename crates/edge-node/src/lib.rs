@@ -34,6 +34,9 @@ pub struct EdgeConfig {
     /// Optional public UDP address advertised in SDP ICE host candidates.
     pub public_udp_addr: Option<SocketAddr>,
     pub relay_udp_bind: SocketAddr,
+    /// Optional relay UDP address reported to Origin in `POST /control/edges`.
+    /// When omitted and `relay_udp_bind` is `0.0.0.0:<port>`, auto-detects container/host IPv4.
+    pub public_relay_addr: Option<SocketAddr>,
     pub origin_relay_addr: SocketAddr,
     /// Optional Origin control-plane HTTP address for automatic self-registration
     /// (`POST /control/edges`) and deregistration (`DELETE /control/edges/{id}`).
@@ -55,6 +58,7 @@ impl Default for EdgeConfig {
             viewer_udp_bind: "0.0.0.0:11000".parse().unwrap(),
             public_udp_addr: None,
             relay_udp_bind: "127.0.0.1:11001".parse().unwrap(),
+            public_relay_addr: None,
             origin_relay_addr: "127.0.0.1:10001".parse().unwrap(),
             origin_control_http: None,
             public_whep_base: None,
@@ -507,6 +511,7 @@ pub struct EdgeRuntime {
     edge_id: EdgeId,
     max_viewers: u32,
     public_whep_base: String,
+    public_relay_addr: SocketAddr,
     origin_control_http: Option<SocketAddr>,
     bearer_token: Option<String>,
     heartbeat_interval: Duration,
@@ -529,6 +534,14 @@ impl EdgeRuntime {
         });
 
         let relay_sock = UdpSocket::bind(config.relay_udp_bind)?;
+        let bound_relay = relay_sock.local_addr()?;
+        let public_relay_addr = config.public_relay_addr.unwrap_or_else(|| {
+            if bound_relay.ip().is_unspecified() {
+                SocketAddr::from((detect_local_ipv4(), bound_relay.port()))
+            } else {
+                bound_relay
+            }
+        });
 
         let signaling = SignalingServer::bind(
             config.http_bind,
@@ -545,6 +558,7 @@ impl EdgeRuntime {
             edge_id: config.edge_id,
             max_viewers: config.max_viewers,
             public_whep_base,
+            public_relay_addr,
             origin_control_http: config.origin_control_http,
             bearer_token: config.bearer_token,
             heartbeat_interval: config.heartbeat_interval,
@@ -580,11 +594,10 @@ impl EdgeRuntime {
         let Some(control_addr) = self.origin_control_http else {
             return Ok(false);
         };
-        let relay_addr = self.relay_udp_addr()?;
         let body = format!(
             "{{\"edge_id\":{},\"relay_addr\":\"{}\",\"whep_url\":\"{}\",\"max_viewers\":{}}}",
             self.edge_id.0,
-            relay_addr,
+            self.public_relay_addr,
             json_escape(&self.public_whep_base),
             self.max_viewers
         );

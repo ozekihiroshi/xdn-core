@@ -1,6 +1,6 @@
 //! Deterministic `str0m` codec pinning and local network helpers shared by Origin and Edge nodes.
 
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::Instant;
 
 use str0m::{Rtc, RtcConfig};
@@ -61,6 +61,24 @@ pub fn detect_local_ipv4() -> Ipv4Addr {
     Ipv4Addr::LOCALHOST
 }
 
+/// Resolve an `IP:PORT` literal or `hostname:PORT` (such as Docker Compose service
+/// names like `origin:10001`), preferring IPv4 addresses when multiple records exist.
+pub fn resolve_socket_addr(spec: &str) -> Option<SocketAddr> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    let mut addrs = trimmed.to_socket_addrs().ok()?;
+    let first = addrs.next()?;
+    if first.is_ipv4() {
+        return Some(first);
+    }
+    addrs.find(SocketAddr::is_ipv4).or(Some(first))
+}
+
 #[cfg(test)]
 mod tests {
     use str0m::format::Codec;
@@ -91,5 +109,16 @@ mod tests {
 
         assert_eq!(opus.len(), 1, "must pin Opus audio");
         assert_eq!(params.len(), 2, "no extra codecs (VP8/VP9/AV1) should remain");
+    }
+
+    #[test]
+    fn resolve_socket_addr_handles_ip_and_localhost_hostname() {
+        assert_eq!(
+            resolve_socket_addr("127.0.0.1:8080"),
+            Some("127.0.0.1:8080".parse().unwrap())
+        );
+        let resolved = resolve_socket_addr("localhost:10001").expect("resolve localhost");
+        assert_eq!(resolved.port(), 10001);
+        assert_eq!(resolve_socket_addr(""), None);
     }
 }

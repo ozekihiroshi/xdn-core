@@ -20,11 +20,12 @@ use std::time::Duration;
 
 use core_router::EdgeId;
 use edge_node::{EdgeConfig, EdgeRuntime};
+use node_kit::resolve_socket_addr;
 
 fn parse_env_addr(key: &str, default: SocketAddr) -> SocketAddr {
     env::var(key)
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| resolve_socket_addr(&v))
         .unwrap_or(default)
 }
 
@@ -40,12 +41,15 @@ fn main() {
     cfg.viewer_udp_bind = parse_env_addr("XDN_EDGE_VIEWER_UDP", cfg.viewer_udp_bind);
     cfg.public_udp_addr = env::var("XDN_EDGE_PUBLIC_UDP")
         .ok()
-        .and_then(|v| v.parse().ok());
+        .and_then(|v| resolve_socket_addr(&v));
     cfg.relay_udp_bind = parse_env_addr("XDN_EDGE_RELAY_UDP", cfg.relay_udp_bind);
+    cfg.public_relay_addr = env::var("XDN_EDGE_PUBLIC_RELAY_UDP")
+        .ok()
+        .and_then(|v| resolve_socket_addr(&v));
     cfg.origin_relay_addr = parse_env_addr("XDN_ORIGIN_RELAY_ADDR", cfg.origin_relay_addr);
     cfg.origin_control_http = env::var("XDN_ORIGIN_CONTROL_HTTP")
         .ok()
-        .and_then(|v| v.parse().ok());
+        .and_then(|v| resolve_socket_addr(&v));
     cfg.public_whep_base = env::var("XDN_EDGE_PUBLIC_WHEP_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -68,13 +72,33 @@ fn main() {
     let mut runtime = EdgeRuntime::bind(cfg.clone()).expect("failed to bind edge-node");
 
     if let Some(ctrl_addr) = cfg.origin_control_http {
-        match runtime.register_with_origin() {
-            Ok(true) => eprintln!(
-                "[edge-node] dynamically registered edge {} with origin {ctrl_addr}",
-                runtime.edge_id().0
-            ),
-            Ok(false) => eprintln!("[edge-node] warning: origin rejected edge registration"),
-            Err(err) => eprintln!("[edge-node] warning: failed to register with origin: {err}"),
+        let mut registered = false;
+        for attempt in 1..=25u32 {
+            match runtime.register_with_origin() {
+                Ok(true) => {
+                    eprintln!(
+                        "[edge-node] dynamically registered edge {} with origin {ctrl_addr} (attempt {attempt})",
+                        runtime.edge_id().0
+                    );
+                    registered = true;
+                    break;
+                }
+                Ok(false) => {
+                    eprintln!(
+                        "[edge-node] warning: origin rejected edge registration (attempt {attempt})"
+                    );
+                }
+                Err(err) if attempt == 25 => {
+                    eprintln!(
+                        "[edge-node] warning: failed to register with origin after {attempt} attempts: {err}"
+                    );
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if !registered {
+            eprintln!("[edge-node] continuing without confirmed dynamic registration");
         }
     }
 

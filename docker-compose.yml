@@ -1,0 +1,74 @@
+# Minimal 3-container dynamic XDN cluster (1 Origin + 2 auto-registering Edges)
+# built from a single lightweight Rust image.
+#
+# Usage:
+#   docker compose up --build -d
+#   bash examples/external-service-demo.sh
+#   docker compose down
+
+services:
+  origin:
+    build: .
+    image: xdn-core:local
+    command: ["origin-node"]
+    environment:
+      XDN_ORIGIN_HTTP: "0.0.0.0:8080"
+      XDN_ORIGIN_INGEST_UDP: "0.0.0.0:10000"
+      XDN_ORIGIN_PUBLIC_UDP: "${XDN_HOST_IP:-127.0.0.1}:10000"
+      XDN_ORIGIN_RELAY_UDP: "0.0.0.0:10001"
+      # Purely dynamic mode: Edges register themselves via POST /control/edges
+      XDN_EDGE_ADDR: "none"
+      XDN_EDGE_HEARTBEAT_TIMEOUT_MS: "5000"
+      XDN_SCALE_OUT_THRESHOLD: "60"
+      XDN_BEARER_TOKEN: "${XDN_BEARER_TOKEN:-}"
+    ports:
+      - "8080:8080/tcp"
+      - "10000:10000/udp"
+
+  edge-1:
+    image: xdn-core:local
+    depends_on:
+      - origin
+    command: ["edge-node"]
+    environment:
+      XDN_EDGE_ID: "1"
+      XDN_EDGE_HTTP: "0.0.0.0:8081"
+      XDN_EDGE_VIEWER_UDP: "0.0.0.0:11000"
+      XDN_EDGE_PUBLIC_UDP: "${XDN_HOST_IP:-127.0.0.1}:11000"
+      XDN_EDGE_RELAY_UDP: "0.0.0.0:11001"
+      XDN_ORIGIN_RELAY_ADDR: "origin:10001"
+      XDN_ORIGIN_CONTROL_HTTP: "origin:8080"
+      XDN_EDGE_PUBLIC_WHEP_URL: "http://${XDN_HOST_IP:-127.0.0.1}:8081"
+      XDN_EDGE_MAX_VIEWERS: "500"
+      XDN_HEARTBEAT_INTERVAL_MS: "1500"
+      XDN_BEARER_TOKEN: "${XDN_BEARER_TOKEN:-}"
+    ports:
+      - "8081:8081/tcp"
+      - "11000:11000/udp"
+
+  edge-2:
+    image: xdn-core:local
+    depends_on:
+      - origin
+    command: ["edge-node"]
+    environment:
+      XDN_EDGE_ID: "2"
+      XDN_EDGE_HTTP: "0.0.0.0:8082"
+      XDN_EDGE_VIEWER_UDP: "0.0.0.0:12000"
+      XDN_EDGE_PUBLIC_UDP: "${XDN_HOST_IP:-127.0.0.1}:12000"
+      XDN_EDGE_RELAY_UDP: "0.0.0.0:12001"
+      XDN_ORIGIN_RELAY_ADDR: "origin:10001"
+      XDN_ORIGIN_CONTROL_HTTP: "origin:8080"
+      XDN_EDGE_PUBLIC_WHEP_URL: "http://${XDN_HOST_IP:-127.0.0.1}:8082"
+      XDN_EDGE_MAX_VIEWERS: "500"
+      XDN_HEARTBEAT_INTERVAL_MS: "1500"
+      XDN_BEARER_TOKEN: "${XDN_BEARER_TOKEN:-}"
+    ports:
+      - "8082:8082/tcp"
+      - "12000:12000/udp"
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: "${XDN_DOCKER_SUBNET:-10.249.88.0/24}"

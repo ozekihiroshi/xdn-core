@@ -96,6 +96,28 @@ Inspect live JSON metrics anytime:
 
 ---
 
+## Docker & External Service Integration
+
+A single multi-stage `distroless` image (`~38 MB`, non-root) bundles both `origin-node` and `edge-node`, switching roles via container command (`origin-node` or `edge-node`):
+
+```bash
+# Build single image and launch a 3-container dynamic cluster (origin + edge-1 + edge-2)
+docker compose up --build -d
+
+# Run external-service integration demo (health, /control/edges, /control/route/1, DataChannel injection)
+bash examples/external-service-demo.sh
+
+# Test automatic failover (edge-2 is evicted after 5s heartbeat timeout)
+docker compose stop edge-2
+
+# Clean up
+docker compose down
+```
+
+Other services can attach to the same Docker network and consume `xdn-core` purely over HTTP:
+- `GET http://origin:8080/control/route/{stream_id}` → obtain the least-loaded Edge's `whep_endpoint` for viewers
+- `POST http://origin:8080/control/streams/{stream_id}/data` → inject synchronized WebRTC DataChannel events
+
 ## Dynamic Control Plane (Stream Manager API)
 
 `origin-node` exposes a minimal, cloud-agnostic control plane (protected by `XDN_BEARER_TOKEN` when set):

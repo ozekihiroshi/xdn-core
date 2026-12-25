@@ -87,6 +87,28 @@ bash scripts/run-local.sh
 
 ---
 
+## Docker イメージ化＆他サービスからの利用
+
+単一のマルチステージ `distroless` イメージ（約 `38 MB`・non-root）に `origin-node` と `edge-node` の両バイナリを同梱しており、起動コマンド（`origin-node` / `edge-node`）で役割を切り替えます：
+
+```bash
+# 単一イメージをビルドして 3 コンテナ動的クラスタ（origin + edge-1 + edge-2）を起動
+docker compose up --build -d
+
+# 外部サービス目線の連携デモ（自動登録確認・最小負荷ルーティング・DataChannel 注入）
+bash examples/external-service-demo.sh
+
+# 自動フェイルオーバー確認（5 秒後に edge-2 が自動退去）
+docker compose stop edge-2
+
+# 停止・クリーンアップ
+docker compose down
+```
+
+他サービス（別コンテナや Web アプリバックエンド）からは、同じ Docker ネットワーク経由で HTTP API だけで連携できます：
+- `GET http://origin:8080/control/route/{stream_id}`：視聴者を振り分ける最小負荷 Edge の `whep_endpoint` を取得
+- `POST http://origin:8080/control/streams/{stream_id}/data`：視聴者の WebRTC DataChannel へ映像同期イベントを注入
+
 ## 動的制御プレーン（Stream Manager 相当の最小 API）
 
 `origin-node` はクラウド非依存の最小制御 API を提供します（`XDN_BEARER_TOKEN` 設定時は Bearer 認証必須）：

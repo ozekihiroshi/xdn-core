@@ -16,12 +16,13 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use core_router::EdgeId;
+use node_kit::resolve_socket_addr;
 use origin_node::{OriginConfig, OriginRuntime};
 
 fn parse_env_addr(key: &str, default: SocketAddr) -> SocketAddr {
     env::var(key)
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| resolve_socket_addr(&v))
         .unwrap_or(default)
 }
 
@@ -36,10 +37,7 @@ fn parse_edges() -> Vec<(EdgeId, SocketAddr)> {
                 .split(',')
                 .enumerate()
                 .filter_map(|(idx, part)| {
-                    part.trim()
-                        .parse::<SocketAddr>()
-                        .ok()
-                        .map(|addr| (EdgeId((idx + 1) as u32), addr))
+                    resolve_socket_addr(part).map(|addr| (EdgeId((idx + 1) as u32), addr))
                 })
                 .collect()
         }
@@ -53,7 +51,7 @@ fn main() {
     cfg.ingest_udp_bind = parse_env_addr("XDN_ORIGIN_INGEST_UDP", cfg.ingest_udp_bind);
     cfg.public_udp_addr = env::var("XDN_ORIGIN_PUBLIC_UDP")
         .ok()
-        .and_then(|v| v.parse().ok());
+        .and_then(|v| resolve_socket_addr(&v));
     cfg.relay_udp_bind = parse_env_addr("XDN_ORIGIN_RELAY_UDP", cfg.relay_udp_bind);
     cfg.edges = parse_edges();
     if let Some(ms) = env::var("XDN_EDGE_HEARTBEAT_TIMEOUT_MS")
