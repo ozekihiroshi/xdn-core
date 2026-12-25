@@ -73,6 +73,8 @@ struct EdgeState {
     pli: PliAggregator,
     reassembler: FrameReassembler,
     frames_written_to_viewers: u64,
+    debug: bool,
+    udp_rx_logged: u32,
 }
 
 impl EdgeState {
@@ -115,7 +117,20 @@ impl EdgeState {
         // Initial drain captures `Event::MediaAdded` and resolves per-viewer video/audio PTs.
         let _ = self.drain_viewer(viewer_id, now);
 
-        Ok((viewer_id.0, answer.to_sdp_string()))
+        let answer_sdp = answer.to_sdp_string();
+        if self.debug {
+            eprintln!(
+                "[edge-node][debug] WHEP offer accepted stream={} viewer={} public_udp={}",
+                stream.0, viewer_id.0, self.public_udp_addr
+            );
+            for line in answer_sdp.lines() {
+                if line.starts_with("a=candidate:") || line.starts_with("a=ice-") || line.starts_with("m=") || line.starts_with("a=rtpmap:") || line.starts_with("a=fmtp:") {
+                    eprintln!("[edge-node][debug] answer: {line}");
+                }
+            }
+        }
+
+        Ok((viewer_id.0, answer_sdp))
     }
 
     fn remove_viewer(&mut self, viewer_id: ViewerId) -> bool {
@@ -181,9 +196,16 @@ impl EdgeState {
             match output {
                 Output::Timeout(deadline) => return Some(deadline),
                 Output::Transmit(transmit) => {
-                    let _ = self
+                    if let Err(err) = self
                         .viewer_sock
-                        .send_to(&transmit.contents, transmit.destination);
+                        .send_to(&transmit.contents, transmit.destination)
+                        && self.debug
+                    {
+                        eprintln!(
+                            "[edge-node][debug] viewer send_to {} failed: {err}",
+                            transmit.destination
+                        );
+                    }
                 }
                 Output::Event(event) => match event {
                     Event::MediaAdded(added) => {
@@ -205,8 +227,13 @@ impl EdgeState {
                             self.request_upstream_pli(stream, KeyframeKind::Pli, now);
                         }
                     }
-                    Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                        if let Some(session) = self.viewers.get_mut(&viewer_id) {
+                    Event::IceConnectionStateChange(state) => {
+                        if self.debug {
+                            eprintln!("[edge-node][debug] viewer {} ice={state:?}", viewer_id.0);
+                        }
+                        if state == IceConnectionState::Disconnected
+                            && let Some(session) = self.viewers.get_mut(&viewer_id)
+                        {
                             session.connected = false;
                         }
                     }
@@ -233,8 +260,15 @@ impl EdgeState {
     fn handle_viewer_datagram(&mut self, raw: &[u8], src: SocketAddr, now: Instant) {
         // Use the advertised candidate address as `destination` so `str0m` matches
         // incoming packets even when the socket is bound to `0.0.0.0`.
-        let Ok(receive) = Receive::new(Protocol::Udp, src, self.public_udp_addr, raw) else {
-            return;
+        let receive = match Receive::new(Protocol::Udp, src, self.public_udp_addr, raw) {
+            Ok(r) => r,
+            Err(err) => {
+                if self.debug && self.udp_rx_logged < 10 {
+                    self.udp_rx_logged += 1;
+                    eprintln!("[edge-node][debug] Receive::new err from {src} ({}B): {err}", raw.len());
+                }
+                return;
+            }
         };
         let input = Input::Receive(now, receive);
 
@@ -253,6 +287,15 @@ impl EdgeState {
             .iter()
             .find(|(_, session)| session.rtc.accepts(&input))
             .map(|(&id, _)| id);
+
+        if self.debug && self.udp_rx_logged < 10 {
+            self.udp_rx_logged += 1;
+            eprintln!(
+                "[edge-node][debug] UDP rx from {src} -> {} ({}B) matched={matched:?}",
+                self.public_udp_addr,
+                raw.len()
+            );
+        }
 
         if let Some(viewer_id) = matched {
             self.addr_to_viewer.insert(src, viewer_id);
@@ -395,6 +438,8 @@ impl EdgeRuntime {
                 pli: PliAggregator::new(config.pli_cooldown),
                 reassembler: FrameReassembler::new(config.reassembly_max_age),
                 frames_written_to_viewers: 0,
+                debug: std::env::var("XDN_DEBUG").is_ok_and(|v| !v.is_empty() && v != "0"),
+                udp_rx_logged: 0,
             },
             recv_buf: vec![0u8; 4096],
         })

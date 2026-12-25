@@ -10,6 +10,11 @@ cd "$ROOT_DIR"
 
 cargo build -p origin-node -p edge-node
 
+# For local single-machine testing (especially WSL2 mirrored networking), bind loopback
+# so bidirectional UDP works cleanly with ICE-Lite. Override via env vars for LAN/cloud.
+export XDN_ORIGIN_INGEST_UDP="${XDN_ORIGIN_INGEST_UDP:-127.0.0.1:10000}"
+export XDN_EDGE_VIEWER_UDP="${XDN_EDGE_VIEWER_UDP:-127.0.0.1:11000}"
+
 "$CARGO_TARGET_DIR/debug/origin-node" &
 ORIGIN_PID=$!
 "$CARGO_TARGET_DIR/debug/edge-node" &

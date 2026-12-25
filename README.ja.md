@@ -72,6 +72,8 @@ bash scripts/run-local.sh
 - `curl http://127.0.0.1:8080/metrics`
 - `curl http://127.0.0.1:8081/metrics`
 
+> **WSL2 Mirrored モードでの補足**：通常の Linux サーバ / EC2 / VPS ではそのまま動作します。WSL2（Mirrored モード）内で Rust ノードを動かしつつ Windows 側 Chrome から視聴する場合は、LAN IP 宛の返信が Linux カーネル内で折り返される仕様を避けるため、Windows 側で `node scripts/wsl-win-udp-bridge.mjs` を併用し、WSL2 側を `XDN_ORIGIN_INGEST_UDP=127.0.0.1:20000 XDN_ORIGIN_PUBLIC_UDP=<LAN_IP>:10000 XDN_EDGE_VIEWER_UDP=127.0.0.1:21000 XDN_EDGE_PUBLIC_UDP=<LAN_IP>:11000 bash scripts/run-local.sh` で起動してください。
+
 ### 3. ブラウザまたは OBS Studio で疎通確認
 
 **方法 A：ブラウザだけで試す（OBS 不要）**

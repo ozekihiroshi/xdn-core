@@ -79,6 +79,8 @@ Inspect live JSON metrics anytime:
 - `curl http://127.0.0.1:8080/metrics`
 - `curl http://127.0.0.1:8081/metrics`
 
+> **WSL2 Mirrored Networking note**: On native Linux/EC2/VPS, `origin-node` and `edge-node` work out of the box. When running the Rust nodes inside WSL2 (Mirrored mode) while viewing from Windows Chrome, run the included Windows-side helper `node scripts/wsl-win-udp-bridge.mjs` alongside `XDN_ORIGIN_INGEST_UDP=127.0.0.1:20000 XDN_ORIGIN_PUBLIC_UDP=<LAN_IP>:10000 XDN_EDGE_VIEWER_UDP=127.0.0.1:21000 XDN_EDGE_PUBLIC_UDP=<LAN_IP>:11000 bash scripts/run-local.sh` so bidirectional UDP bypasses WSL2's shared-IP loopback hairpin quirk.
+
 ### 3. Stream with OBS Studio or Browser Test Pages
 
 **Option A — Browser-only test (no OBS required):**

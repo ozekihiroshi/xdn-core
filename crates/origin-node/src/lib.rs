@@ -70,6 +70,8 @@ struct OriginState {
     frames_fragmented: u64,
     datagrams_relayed: u64,
     frames_dropped_too_large: u64,
+    debug: bool,
+    udp_rx_logged: u32,
 }
 
 impl OriginState {
@@ -116,7 +118,20 @@ impl OriginState {
         // Initial drain captures `Event::MediaAdded` so video_mid / audio_mid are known immediately.
         let _ = self.drain_publisher(stream);
 
-        Ok((session_id, answer.to_sdp_string()))
+        let answer_sdp = answer.to_sdp_string();
+        if self.debug {
+            eprintln!(
+                "[origin-node][debug] WHIP offer accepted stream={} session={} public_udp={}",
+                stream.0, session_id, self.public_udp_addr
+            );
+            for line in answer_sdp.lines() {
+                if line.starts_with("a=candidate:") || line.starts_with("a=ice-") || line.starts_with("m=") || line.starts_with("a=rtpmap:") || line.starts_with("a=fmtp:") {
+                    eprintln!("[origin-node][debug] answer: {line}");
+                }
+            }
+        }
+
+        Ok((session_id, answer_sdp))
     }
 
     fn remove_publisher(&mut self, stream: StreamId) -> bool {
@@ -197,13 +212,25 @@ impl OriginState {
             match output {
                 Output::Timeout(deadline) => return Some(deadline),
                 Output::Transmit(transmit) => {
-                    let _ = self
+                    if let Err(err) = self
                         .ingest_sock
-                        .send_to(&transmit.contents, transmit.destination);
+                        .send_to(&transmit.contents, transmit.destination)
+                        && self.debug
+                    {
+                        eprintln!(
+                            "[origin-node][debug] ingest send_to {} failed: {err}",
+                            transmit.destination
+                        );
+                    }
                 }
                 Output::Event(event) => match event {
                     Event::Connected => {
                         eprintln!("[origin-node] stream {} publisher connected", stream.0);
+                    }
+                    Event::IceConnectionStateChange(st) => {
+                        if self.debug {
+                            eprintln!("[origin-node][debug] stream {} ice={st:?}", stream.0);
+                        }
                     }
                     Event::MediaAdded(added) => {
                         if let Some(pub_sess) = self.publishers.get_mut(&stream) {
@@ -225,8 +252,15 @@ impl OriginState {
     fn handle_ingest_datagram(&mut self, raw: &[u8], src: SocketAddr, now: Instant) {
         // Use the advertised candidate address as `destination` so `str0m` matches
         // incoming packets even when the socket is bound to `0.0.0.0`.
-        let Ok(receive) = Receive::new(Protocol::Udp, src, self.public_udp_addr, raw) else {
-            return;
+        let receive = match Receive::new(Protocol::Udp, src, self.public_udp_addr, raw) {
+            Ok(r) => r,
+            Err(err) => {
+                if self.debug && self.udp_rx_logged < 10 {
+                    self.udp_rx_logged += 1;
+                    eprintln!("[origin-node][debug] Receive::new err from {src} ({}B): {err}", raw.len());
+                }
+                return;
+            }
         };
         let input = Input::Receive(now, receive);
 
@@ -245,6 +279,15 @@ impl OriginState {
             .iter()
             .find(|(_, pub_sess)| pub_sess.rtc.accepts(&input))
             .map(|(&stream, _)| stream);
+
+        if self.debug && self.udp_rx_logged < 10 {
+            self.udp_rx_logged += 1;
+            eprintln!(
+                "[origin-node][debug] UDP rx from {src} -> {} ({}B) matched={matched:?}",
+                self.public_udp_addr,
+                raw.len()
+            );
+        }
 
         if let Some(stream) = matched {
             self.addr_to_stream.insert(src, stream);
@@ -347,6 +390,8 @@ impl OriginRuntime {
                 frames_fragmented: 0,
                 datagrams_relayed: 0,
                 frames_dropped_too_large: 0,
+                debug: std::env::var("XDN_DEBUG").is_ok_and(|v| !v.is_empty() && v != "0"),
+                udp_rx_logged: 0,
             },
             recv_buf: vec![0u8; 4096],
         })
