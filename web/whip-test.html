@@ -30,12 +30,17 @@
       <button id="startBtn">Start Publishing</button>
       <button id="stopBtn" disabled>Stop</button>
     </div>
+    <div class="controls">
+      <input id="dcInput" type="text" value='{"event":"ping","ts":1}' placeholder="DataChannel 'events' message" />
+      <button id="sendDcBtn" disabled style="background:#8957e5;color:#fff">Send DataChannel Event</button>
+    </div>
     <canvas id="canvas" width="640" height="360"></canvas>
     <pre id="log"></pre>
   </div>
 
   <script>
     let pc = null;
+    let dc = null;
     let sessionUrl = null;
     let rafId = null;
     let audioCtx = null;
@@ -114,6 +119,15 @@
         const aTrack = dest.stream.getAudioTracks()[0];
         pc.addTransceiver(vTrack, { direction: "sendonly" });
         pc.addTransceiver(aTrack, { direction: "sendonly" });
+        dc = pc.createDataChannel("events");
+        dc.onopen = () => {
+          log("DataChannel 'events' open");
+          $("sendDcBtn").disabled = false;
+        };
+        dc.onclose = () => {
+          log("DataChannel 'events' closed");
+          $("sendDcBtn").disabled = true;
+        };
 
         pc.oniceconnectionstatechange = () => log(`iceConnectionState = ${pc.iceConnectionState}`);
 
@@ -170,10 +184,19 @@
         pc.close();
         pc = null;
       }
+      dc = null;
       $("startBtn").disabled = false;
       $("stopBtn").disabled = true;
+      $("sendDcBtn").disabled = true;
     }
 
+    $("sendDcBtn").addEventListener("click", () => {
+      if (dc && dc.readyState === "open") {
+        const msg = $("dcInput").value;
+        dc.send(msg);
+        log(`DC sent: ${msg}`);
+      }
+    });
     $("startBtn").addEventListener("click", start);
     $("stopBtn").addEventListener("click", stop);
   </script>

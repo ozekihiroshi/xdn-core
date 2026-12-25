@@ -107,6 +107,7 @@ Inspect live JSON metrics anytime:
 | `POST /control/edges/{id}/heartbeat` | Refresh Edge liveness & viewer count over HTTP (in addition to 13B UDP heartbeats `0x03`) |
 | `DELETE /control/edges/{id}` | Gracefully deregister an Edge and detach it from `ForwardTable` |
 | `GET /control/route/{stream_id}` | Return the least-loaded active Edge's `whep_endpoint` for a viewer (`503` if cluster is full/empty) |
+| `POST /control/streams/{stream_id}/data` | Broadcast a synchronized DataChannel event (`{"label":"events","data":"..."}`) across all Edges to connected viewers |
 
 ## Configuration (Environment Variables)
 
@@ -140,7 +141,7 @@ Inspect live JSON metrics anytime:
 - [x] **Step 1**: Pure Sans I/O `core-router` (`pli` / `router` / `relay` / `metrics`) + deterministic unit tests
 - [x] **Step 2**: `node-kit` (HTTP WHIP/WHEP + `str0m` fixed codec pinning), `origin-node` ↔ `edge-node`, browser test pages, and real WebRTC E2E test
 - [x] **Step 3-1**: Dynamic control plane (`EdgeRegistry`, `/control/edges`, `/control/route/{id}`, 13B UDP heartbeats & automatic expiry eviction)
-- [ ] **Step 3-2**: Synchronized WebRTC DataChannel fanout over the same Origin → Edge path
+- [x] **Step 3-2**: Synchronized WebRTC DataChannel fanout (`0x04` MTU-safe relay, publisher DC + `POST /control/streams/{id}/data` server injection)
 - [ ] **Step 3-3**: `mio`/epoll event-driven wakeup loop replacing fixed tick sleep
 
 ## License

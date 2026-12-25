@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use core_router::{
     CoreMetrics, EdgeId, EdgeRegistry, ForwardTable, FrameReassembler, PliAggregator,
     RegistryMetrics, StreamId, Target, UpstreamAction, decode_heartbeat, decode_pli,
-    fragment_media_frame,
+    fragment_data_message, fragment_media_frame,
 };
 use node_kit::{
     SignalingConfig, SignalingHandler, SignalingServer, build_server_rtc, detect_local_ipv4,
     is_h264_keyframe, json_escape, json_get_str, json_get_u64,
 };
 use str0m::change::SdpOffer;
+use str0m::channel::ChannelId;
 use str0m::media::{KeyframeRequestKind, MediaData, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
@@ -61,6 +62,7 @@ struct PublisherSession {
     rtc: Rtc,
     video_mid: Option<Mid>,
     audio_mid: Option<Mid>,
+    channels: HashMap<ChannelId, String>,
     next_frame_seq: u32,
 }
 
@@ -77,9 +79,11 @@ struct OriginState {
     pli: PliAggregator,
     /// Unused on Origin, kept only so `CoreMetrics::snapshot` reports a uniform schema.
     dummy_reassembler: FrameReassembler,
+    next_data_seq: HashMap<StreamId, u32>,
     frames_fragmented: u64,
     datagrams_relayed: u64,
     frames_dropped_too_large: u64,
+    data_messages_relayed: u64,
     debug: bool,
     udp_rx_logged: u32,
 }
@@ -150,6 +154,7 @@ impl OriginState {
                 rtc,
                 video_mid: None,
                 audio_mid: None,
+                channels: HashMap::new(),
                 next_frame_seq: 0,
             },
         );
@@ -238,6 +243,51 @@ impl OriginState {
         }
     }
 
+    fn relay_data(&mut self, stream: StreamId, label: &str, binary: bool, payload: &[u8]) -> usize {
+        let seq_entry = self.next_data_seq.entry(stream).or_insert(0);
+        let msg_seq = *seq_entry;
+        *seq_entry = seq_entry.wrapping_add(1);
+
+        let datagrams = match fragment_data_message(stream, label, binary, msg_seq, payload) {
+            Ok(pkts) => pkts,
+            Err(_) => {
+                self.frames_dropped_too_large += 1;
+                return 0;
+            }
+        };
+
+        // Fan out to Edges subscribed to `stream`; if called via control API before a WHIP
+        // publisher attaches, fall back to all currently registered active Edges.
+        let mut target_addrs = Vec::new();
+        if self.routes.target_count(stream) > 0 {
+            let empty = bytes::Bytes::new();
+            self.routes.fanout_each(stream, &empty, |target, _| {
+                if let Target::DownstreamEdge(edge_id) = target
+                    && let Some(edge_info) = self.registry.get(edge_id)
+                {
+                    target_addrs.push(edge_info.relay_addr);
+                }
+            });
+        } else {
+            for edge_info in self.registry.edges() {
+                target_addrs.push(edge_info.relay_addr);
+            }
+        }
+
+        if target_addrs.is_empty() {
+            return 0;
+        }
+
+        self.data_messages_relayed += 1;
+        for pkt in &datagrams {
+            for &edge_addr in &target_addrs {
+                let _ = self.relay_sock.send_to(pkt, edge_addr);
+                self.datagrams_relayed += 1;
+            }
+        }
+        target_addrs.len()
+    }
+
     fn request_publisher_keyframe(&mut self, stream: StreamId) {
         let Some(pub_sess) = self.publishers.get_mut(&stream) else {
             return;
@@ -293,6 +343,31 @@ impl OriginState {
                     }
                     Event::MediaData(data) => {
                         self.relay_media(stream, &data);
+                    }
+                    Event::ChannelOpen(id, label) => {
+                        if self.debug {
+                            eprintln!(
+                                "[origin-node][debug] stream {} datachannel open: {label}",
+                                stream.0
+                            );
+                        }
+                        if let Some(pub_sess) = self.publishers.get_mut(&stream) {
+                            pub_sess.channels.insert(id, label);
+                        }
+                    }
+                    Event::ChannelClose(id) => {
+                        if let Some(pub_sess) = self.publishers.get_mut(&stream) {
+                            pub_sess.channels.remove(&id);
+                        }
+                    }
+                    Event::ChannelData(cd) => {
+                        let label = self
+                            .publishers
+                            .get(&stream)
+                            .and_then(|p| p.channels.get(&cd.id))
+                            .cloned()
+                            .unwrap_or_default();
+                        self.relay_data(stream, &label, cd.binary, &cd.data);
                     }
                     _ => {}
                 },
@@ -437,7 +512,7 @@ impl SignalingHandler for OriginState {
             .registry
             .scale_out_needed(self.scale_out_threshold_percent);
         format!(
-            "{{\"node\":\"origin\",\"publishers\":{},\"active_streams\":{},\"active_targets\":{},\"active_edges\":{},\"total_edge_viewers\":{},\"total_edge_capacity\":{},\"edges_expired\":{},\"scale_out_needed\":{},\"frames_fragmented\":{},\"datagrams_relayed\":{},\"frames_dropped_too_large\":{},\"pli_received\":{},\"pli_emitted\":{},\"pli_suppressed\":{}}}",
+            "{{\"node\":\"origin\",\"publishers\":{},\"active_streams\":{},\"active_targets\":{},\"active_edges\":{},\"total_edge_viewers\":{},\"total_edge_capacity\":{},\"edges_expired\":{},\"scale_out_needed\":{},\"frames_fragmented\":{},\"datagrams_relayed\":{},\"frames_dropped_too_large\":{},\"data_messages_relayed\":{},\"pli_received\":{},\"pli_emitted\":{},\"pli_suppressed\":{}}}",
             self.publishers.len(),
             m.active_streams,
             m.active_targets,
@@ -449,6 +524,7 @@ impl SignalingHandler for OriginState {
             self.frames_fragmented,
             self.datagrams_relayed,
             self.frames_dropped_too_large,
+            self.data_messages_relayed,
             m.pli.received,
             m.pli.emitted,
             m.pli.suppressed,
@@ -613,6 +689,30 @@ impl SignalingHandler for OriginState {
                 ))
             }
 
+            ("POST", ["control", "streams", stream_str, "data"]) => {
+                let Ok(stream_num) = stream_str.parse::<u64>() else {
+                    return Some((
+                        400,
+                        "Bad Request",
+                        "{\"error\":\"invalid stream_id\"}".to_string(),
+                    ));
+                };
+                let label = json_get_str(body, "label").unwrap_or_else(|| "events".to_string());
+                let payload = json_get_str(body, "data").unwrap_or_else(|| body.to_string());
+                let edges_sent =
+                    self.relay_data(StreamId(stream_num), &label, false, payload.as_bytes());
+                Some((
+                    200,
+                    "OK",
+                    format!(
+                        "{{\"stream_id\":{},\"label\":\"{}\",\"edges_notified\":{}}}",
+                        stream_num,
+                        json_escape(&label),
+                        edges_sent
+                    ),
+                ))
+            }
+
             _ => None,
         }
     }
@@ -667,9 +767,11 @@ impl OriginRuntime {
                 routes: ForwardTable::new(),
                 pli: PliAggregator::new(config.pli_cooldown),
                 dummy_reassembler: FrameReassembler::new(Duration::from_millis(150)),
+                next_data_seq: HashMap::new(),
                 frames_fragmented: 0,
                 datagrams_relayed: 0,
                 frames_dropped_too_large: 0,
+                data_messages_relayed: 0,
                 debug: std::env::var("XDN_DEBUG").is_ok_and(|v| !v.is_empty() && v != "0"),
                 udp_rx_logged: 0,
             },

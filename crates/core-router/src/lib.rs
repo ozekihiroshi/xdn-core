@@ -16,10 +16,12 @@ pub use metrics::CoreMetrics;
 pub use pli::{EdgeId, KeyframeKind, PliAggregator, PliMetrics, StreamId, UpstreamAction, ViewerId};
 pub use registry::{EdgeInfo, EdgeRegistry, RegistryMetrics};
 pub use relay::{
-    EdgeHeartbeat, EvictedFrame, FLAG_KEYFRAME, FLAG_VIDEO, FragmentError, FrameReassembler,
-    HEARTBEAT_PACKET_LEN, MAX_CHUNK_LEN, MAX_FRAGMENTS, MAX_FRAME_PAYLOAD_LEN, MAX_UDP_PAYLOAD,
-    MEDIA_HEADER_LEN, PLI_PACKET_LEN, RELAY_TYPE_HEARTBEAT, RELAY_TYPE_MEDIA, RELAY_TYPE_PLI,
-    ReassembledFrame, RelayMetrics, decode_heartbeat, decode_pli, encode_heartbeat, encode_pli,
-    fragment_media_frame,
+    DATA_HEADER_LEN, DataReassembler, DataRelayMetrics, EdgeHeartbeat, EvictedFrame,
+    FLAG_DATA_BINARY, FLAG_KEYFRAME, FLAG_VIDEO, FragmentError, FrameReassembler,
+    HEARTBEAT_PACKET_LEN, MAX_CHUNK_LEN, MAX_DATA_CHUNK_LEN, MAX_DATA_MESSAGE_LEN, MAX_FRAGMENTS,
+    MAX_FRAME_PAYLOAD_LEN, MAX_UDP_PAYLOAD, MEDIA_HEADER_LEN, PLI_PACKET_LEN, RELAY_TYPE_DATA,
+    RELAY_TYPE_HEARTBEAT, RELAY_TYPE_MEDIA, RELAY_TYPE_PLI, ReassembledData, ReassembledFrame,
+    RelayMetrics, decode_heartbeat, decode_pli, encode_heartbeat, encode_pli,
+    fragment_data_message, fragment_media_frame,
 };
 pub use router::{ForwardTable, Target};

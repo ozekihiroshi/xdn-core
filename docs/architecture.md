@@ -84,6 +84,21 @@ Origin ↔ Edge 間はブラウザ互換の重いネゴシエーションを避�
 
 - `POST /control/edges` で動的登録された Edge は定期的に 13B UDP ハートビートを送信し、`edge_heartbeat_timeout`（既定 10 秒）を超過すると `EdgeRegistry::evict_expired` により `ForwardTable` から自動切り離しされる。
 
+### 3.4 Origin → Edge：DataChannel フラグメント（ヘッダ 16B + ペイロード最大 1,184B = 最大 1,200B）
+
+| Offset | Size | Field | 説明 |
+|---|---|---|---|
+| 0 | 1B | `type` | `0x04` (`RELAY_TYPE_DATA`) |
+| 1 | 1B | `flags` | `bit0 (0x01)`: `is_binary`（`0` = UTF-8 text、`1` = binary） |
+| 2 | 8B | `stream_id` | `u64` big-endian |
+| 10 | 4B | `msg_seq` | `u32` big-endian |
+| 14 | 1B | `frag_idx` | `u8` (`0 .. frag_cnt`) |
+| 15 | 1B | `frag_cnt` | `u8` (`1 ..= 255`) |
+| 16 | `<= 1184B` | `chunk` | `[label_len (2B BE)][label UTF-8][payload]` の分割断片 |
+
+- 映像・音声と同一の UDP リレー経路を流れるため、別経路の WebSocket と比べて時刻ズレが起きにくい。
+- 配信元の WebRTC DataChannel だけでなく、OBS 配信時にも外部バックエンドから `POST /control/streams/{stream_id}/data` で同期イベントを注入できる。
+
 ---
 
 ## 4. 2 段 PLI 集約の動作契約

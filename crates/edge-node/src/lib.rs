@@ -9,14 +9,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_router::{
-    CoreMetrics, EdgeId, ForwardTable, FrameReassembler, KeyframeKind, PliAggregator, StreamId,
-    Target, UpstreamAction, ViewerId, encode_heartbeat, encode_pli,
+    CoreMetrics, DataReassembler, DataRelayMetrics, EdgeId, ForwardTable, FrameReassembler,
+    KeyframeKind, PliAggregator, RELAY_TYPE_DATA, RELAY_TYPE_MEDIA, StreamId, Target,
+    UpstreamAction, ViewerId, encode_heartbeat, encode_pli,
 };
 use node_kit::{
     SignalingConfig, SignalingHandler, SignalingServer, build_server_rtc, detect_local_ipv4,
     json_escape, send_control_request,
 };
 use str0m::change::SdpOffer;
+use str0m::channel::ChannelId;
 use str0m::format::Codec;
 use str0m::media::{Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
@@ -71,6 +73,9 @@ struct ViewerSession {
     video: Option<(Mid, Pt)>,
     audio: Option<(Mid, Pt)>,
     mid_to_stream: HashMap<Mid, StreamId>,
+    /// Open WebRTC DataChannels keyed by label (and reverse map for cleanup on close).
+    channels: HashMap<String, ChannelId>,
+    channel_labels: HashMap<ChannelId, String>,
     connected: bool,
     sent_initial_pli: bool,
 }
@@ -86,7 +91,9 @@ struct EdgeState {
     routes: ForwardTable,
     pli: PliAggregator,
     reassembler: FrameReassembler,
+    data_reassembler: DataReassembler,
     frames_written_to_viewers: u64,
+    data_messages_written: u64,
     debug: bool,
     udp_rx_logged: u32,
 }
@@ -121,6 +128,8 @@ impl EdgeState {
                 video: None,
                 audio: None,
                 mid_to_stream: HashMap::new(),
+                channels: HashMap::new(),
+                channel_labels: HashMap::new(),
                 connected: false,
                 sent_initial_pli: false,
             },
@@ -265,6 +274,25 @@ impl EdgeState {
                             self.request_upstream_pli(stream, kind, now);
                         }
                     }
+                    Event::ChannelOpen(id, label) => {
+                        if self.debug {
+                            eprintln!(
+                                "[edge-node][debug] viewer {} datachannel open: {label}",
+                                viewer_id.0
+                            );
+                        }
+                        if let Some(session) = self.viewers.get_mut(&viewer_id) {
+                            session.channels.insert(label.clone(), id);
+                            session.channel_labels.insert(id, label);
+                        }
+                    }
+                    Event::ChannelClose(id) => {
+                        if let Some(session) = self.viewers.get_mut(&viewer_id)
+                            && let Some(label) = session.channel_labels.remove(&id)
+                        {
+                            session.channels.remove(&label);
+                        }
+                    }
                     _ => {}
                 },
             }
@@ -321,6 +349,17 @@ impl EdgeState {
     }
 
     fn handle_relay_packet(&mut self, raw: &[u8], now: Instant) {
+        if raw.is_empty() {
+            return;
+        }
+        match raw[0] {
+            RELAY_TYPE_MEDIA => self.handle_media_relay_packet(raw, now),
+            RELAY_TYPE_DATA => self.handle_data_relay_packet(raw, now),
+            _ => {}
+        }
+    }
+
+    fn handle_media_relay_packet(&mut self, raw: &[u8], now: Instant) {
         let Some(frame) = self.reassembler.push_datagram(raw, now) else {
             return;
         };
@@ -369,6 +408,43 @@ impl EdgeState {
             }
         }
     }
+
+    fn handle_data_relay_packet(&mut self, raw: &[u8], now: Instant) {
+        let Some(msg) = self.data_reassembler.push_datagram(raw, now) else {
+            return;
+        };
+
+        let mut target_viewers = Vec::new();
+        self.routes
+            .fanout_each(msg.stream, &msg.payload, |target, _| {
+                if let Target::LocalViewer(viewer_id) = target {
+                    target_viewers.push(viewer_id);
+                }
+            });
+
+        for viewer_id in target_viewers {
+            let mut wrote = false;
+            if let Some(session) = self.viewers.get_mut(&viewer_id)
+                && session.connected
+            {
+                let chan_id = if msg.label.is_empty() {
+                    session.channels.values().next().copied()
+                } else {
+                    session.channels.get(&msg.label).copied()
+                };
+                if let Some(id) = chan_id
+                    && let Some(mut chan) = session.rtc.channel(id)
+                    && matches!(chan.write(msg.binary, &msg.payload), Ok(true))
+                {
+                    wrote = true;
+                    self.data_messages_written += 1;
+                }
+            }
+            if wrote {
+                let _ = self.drain_viewer(viewer_id, now);
+            }
+        }
+    }
 }
 
 impl SignalingHandler for EdgeState {
@@ -391,8 +467,9 @@ impl SignalingHandler for EdgeState {
 
     fn metrics_json(&self) -> String {
         let m = CoreMetrics::snapshot(&self.pli, &self.reassembler, &self.routes);
+        let dm = self.data_reassembler.metrics();
         format!(
-            "{{\"node\":\"edge\",\"viewers\":{},\"active_streams\":{},\"active_targets\":{},\"frames_reassembled\":{},\"single_packet_fast_path\":{},\"multi_packet_reassembled\":{},\"frames_evicted_incomplete\":{},\"frames_written_to_viewers\":{},\"pli_received\":{},\"pli_emitted\":{},\"pli_suppressed\":{},\"pli_cancelled_by_keyframe\":{}}}",
+            "{{\"node\":\"edge\",\"viewers\":{},\"active_streams\":{},\"active_targets\":{},\"frames_reassembled\":{},\"single_packet_fast_path\":{},\"multi_packet_reassembled\":{},\"frames_evicted_incomplete\":{},\"frames_written_to_viewers\":{},\"data_messages_reassembled\":{},\"data_messages_written\":{},\"pli_received\":{},\"pli_emitted\":{},\"pli_suppressed\":{},\"pli_cancelled_by_keyframe\":{}}}",
             self.viewers.len(),
             m.active_streams,
             m.active_targets,
@@ -401,6 +478,8 @@ impl SignalingHandler for EdgeState {
             m.relay.multi_packet_reassembled,
             m.relay.frames_evicted_incomplete,
             self.frames_written_to_viewers,
+            dm.messages_reassembled,
+            self.data_messages_written,
             m.pli.received,
             m.pli.emitted,
             m.pli.suppressed,
@@ -469,7 +548,9 @@ impl EdgeRuntime {
                 routes: ForwardTable::new(),
                 pli: PliAggregator::new(config.pli_cooldown),
                 reassembler: FrameReassembler::new(config.reassembly_max_age),
+                data_reassembler: DataReassembler::new(config.reassembly_max_age),
                 frames_written_to_viewers: 0,
+                data_messages_written: 0,
                 debug: std::env::var("XDN_DEBUG").is_ok_and(|v| !v.is_empty() && v != "0"),
                 udp_rx_logged: 0,
             },
@@ -557,6 +638,14 @@ impl EdgeRuntime {
         )
     }
 
+    pub fn data_metrics(&self) -> DataRelayMetrics {
+        self.state.data_reassembler.metrics()
+    }
+
+    pub fn data_messages_written(&self) -> u64 {
+        self.state.data_messages_written
+    }
+
     /// Execute one non-blocking tick of signaling, relay media, viewer UDP, and timers.
     pub fn step(&mut self, now: Instant) {
         // 1) Non-blocking HTTP WHEP signaling
@@ -607,13 +696,14 @@ impl EdgeRuntime {
             }
         }
 
-        // 5) Evict expired incomplete frames and trigger PLI recovery for lost video frames
+        // 5) Evict expired incomplete media frames and DataChannel fragments
         for evicted in self.state.reassembler.evict_expired(now) {
             if evicted.is_video {
                 self.state
                     .request_upstream_pli(evicted.stream, KeyframeKind::Pli, now);
             }
         }
+        let _ = self.state.data_reassembler.evict_expired(now);
 
         // 6) Flush trailing aggregated PLIs when cooldown expires
         for action in self.state.pli.poll_timeout(now) {

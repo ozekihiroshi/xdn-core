@@ -9,6 +9,10 @@
 //!   `[clock_rate (4B BE)][frame_seq (4B BE)][frag_idx (1B)][frag_cnt (1B)][chunk...]`
 //! - Edge Heartbeat (Edge -> Origin, 13 bytes):
 //!   `[type=0x03 (1B)][edge_id (4B BE)][active_viewers (4B BE)][max_viewers (4B BE)]`
+//! - DataChannel message fragment (Origin -> Edge, 16B header + <= 1184B chunk = <= 1200B):
+//!   `[type=0x04 (1B)][flags (1B: bit0=is_binary)][stream_id (8B BE)][msg_seq (4B BE)]`
+//!   `[frag_idx (1B)][frag_cnt (1B)][chunk...]`
+//!   Logical payload before fragmentation: `[label_len (2B BE)][label UTF-8][data bytes]`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -21,19 +25,24 @@ use crate::pli::{EdgeId, StreamId};
 pub const RELAY_TYPE_PLI: u8 = 0x01;
 pub const RELAY_TYPE_MEDIA: u8 = 0x02;
 pub const RELAY_TYPE_HEARTBEAT: u8 = 0x03;
+pub const RELAY_TYPE_DATA: u8 = 0x04;
 
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_VIDEO: u8 = 0x02;
+pub const FLAG_DATA_BINARY: u8 = 0x01;
 
 pub const PLI_PACKET_LEN: usize = 9;
 pub const HEARTBEAT_PACKET_LEN: usize = 13;
+pub const DATA_HEADER_LEN: usize = 16;
 pub const MEDIA_HEADER_LEN: usize = 28;
 
 /// Safe UDP payload ceiling accounting for IPv4/IPv6 + UDP + tunnel headers.
 pub const MAX_UDP_PAYLOAD: usize = 1200;
 pub const MAX_CHUNK_LEN: usize = MAX_UDP_PAYLOAD - MEDIA_HEADER_LEN;
+pub const MAX_DATA_CHUNK_LEN: usize = MAX_UDP_PAYLOAD - DATA_HEADER_LEN;
 pub const MAX_FRAGMENTS: usize = u8::MAX as usize;
 pub const MAX_FRAME_PAYLOAD_LEN: usize = MAX_FRAGMENTS * MAX_CHUNK_LEN;
+pub const MAX_DATA_MESSAGE_LEN: usize = MAX_FRAGMENTS * MAX_DATA_CHUNK_LEN;
 
 /// Default cap on concurrent incomplete frames tracked per stream.
 pub const DEFAULT_MAX_INFLIGHT_PER_STREAM: usize = 64;
@@ -413,6 +422,271 @@ impl FrameReassembler {
     }
 }
 
+/// Complete DataChannel message reassembled on the Edge side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReassembledData {
+    pub stream: StreamId,
+    pub label: String,
+    pub binary: bool,
+    pub msg_seq: u32,
+    pub payload: Bytes,
+}
+
+/// Observable counters for `DataReassembler`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DataRelayMetrics {
+    pub messages_reassembled: u64,
+    pub single_packet_fast_path: u64,
+    pub multi_packet_reassembled: u64,
+    pub messages_evicted_incomplete: u64,
+    pub datagrams_invalid: u64,
+    pub datagrams_duplicate: u64,
+    pub inflight_messages: usize,
+}
+
+/// Origin side: serialize `(label, payload)` and split into UDP datagrams <= `MAX_UDP_PAYLOAD`.
+pub fn fragment_data_message(
+    stream: StreamId,
+    label: &str,
+    binary: bool,
+    msg_seq: u32,
+    payload: &[u8],
+) -> Result<Vec<Bytes>, FragmentError> {
+    let label_bytes = label.as_bytes();
+    let label_len = u16::try_from(label_bytes.len()).map_err(|_| FragmentError::FrameTooLarge {
+        len: label_bytes.len(),
+        max: u16::MAX as usize,
+    })?;
+    let logical_len = 2usize
+        .saturating_add(label_bytes.len())
+        .saturating_add(payload.len());
+    if logical_len > MAX_DATA_MESSAGE_LEN {
+        return Err(FragmentError::FrameTooLarge {
+            len: logical_len,
+            max: MAX_DATA_MESSAGE_LEN,
+        });
+    }
+
+    let mut logical = Vec::with_capacity(logical_len);
+    logical.extend_from_slice(&label_len.to_be_bytes());
+    logical.extend_from_slice(label_bytes);
+    logical.extend_from_slice(payload);
+
+    let chunk_count = logical.len().max(1).div_ceil(MAX_DATA_CHUNK_LEN);
+    let frag_cnt = chunk_count as u8;
+    let flags = if binary { FLAG_DATA_BINARY } else { 0 };
+
+    let mut out = Vec::with_capacity(chunk_count);
+    for idx in 0..frag_cnt {
+        let start = idx as usize * MAX_DATA_CHUNK_LEN;
+        let end = (start + MAX_DATA_CHUNK_LEN).min(logical.len());
+        let chunk = &logical[start..end];
+
+        let mut buf = BytesMut::with_capacity(DATA_HEADER_LEN + chunk.len());
+        buf.put_u8(RELAY_TYPE_DATA);
+        buf.put_u8(flags);
+        buf.put_u64(stream.0);
+        buf.put_u32(msg_seq);
+        buf.put_u8(idx);
+        buf.put_u8(frag_cnt);
+        buf.put_slice(chunk);
+        out.push(buf.freeze());
+    }
+
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct DataKey {
+    stream: StreamId,
+    msg_seq: u32,
+}
+
+struct PartialData {
+    created_at: Instant,
+    binary: bool,
+    received: usize,
+    parts: Vec<Option<Bytes>>,
+}
+
+/// Edge side: out-of-order, duplicate-tolerant DataChannel message reassembler (pure Sans I/O).
+pub struct DataReassembler {
+    max_age: Duration,
+    max_inflight_per_stream: usize,
+    inflight: HashMap<DataKey, PartialData>,
+    metrics: DataRelayMetrics,
+}
+
+impl DataReassembler {
+    pub fn new(max_age: Duration) -> Self {
+        Self::with_limits(max_age, DEFAULT_MAX_INFLIGHT_PER_STREAM)
+    }
+
+    pub fn with_limits(max_age: Duration, max_inflight_per_stream: usize) -> Self {
+        Self {
+            max_age,
+            max_inflight_per_stream: max_inflight_per_stream.max(1),
+            inflight: HashMap::new(),
+            metrics: DataRelayMetrics::default(),
+        }
+    }
+
+    pub fn push_datagram(&mut self, raw: &[u8], now: Instant) -> Option<ReassembledData> {
+        if raw.len() < DATA_HEADER_LEN || raw[0] != RELAY_TYPE_DATA {
+            self.metrics.datagrams_invalid += 1;
+            return None;
+        }
+
+        let flags = raw[1];
+        let binary = (flags & FLAG_DATA_BINARY) != 0;
+        let stream = StreamId(u64::from_be_bytes(raw[2..10].try_into().ok()?));
+        let msg_seq = u32::from_be_bytes(raw[10..14].try_into().ok()?);
+        let frag_idx = raw[14] as usize;
+        let frag_cnt = raw[15] as usize;
+
+        if frag_cnt == 0 || frag_idx >= frag_cnt {
+            self.metrics.datagrams_invalid += 1;
+            return None;
+        }
+
+        // Fast path: 1-packet DataChannel message skips the inflight map.
+        if frag_cnt == 1 {
+            let Some((label, payload)) = decode_logical_data(&raw[DATA_HEADER_LEN..]) else {
+                self.metrics.datagrams_invalid += 1;
+                return None;
+            };
+            self.metrics.messages_reassembled += 1;
+            self.metrics.single_packet_fast_path += 1;
+            return Some(ReassembledData {
+                stream,
+                label,
+                binary,
+                msg_seq,
+                payload,
+            });
+        }
+
+        let key = DataKey { stream, msg_seq };
+        if !self.inflight.contains_key(&key) {
+            self.enforce_stream_limit(stream);
+        }
+
+        let entry = self.inflight.entry(key).or_insert_with(|| PartialData {
+            created_at: now,
+            binary,
+            received: 0,
+            parts: vec![None; frag_cnt],
+        });
+
+        if entry.parts.len() != frag_cnt || entry.binary != binary {
+            self.metrics.datagrams_invalid += 1;
+            return None;
+        }
+        if entry.parts[frag_idx].is_some() {
+            self.metrics.datagrams_duplicate += 1;
+            return None;
+        }
+
+        entry.parts[frag_idx] = Some(Bytes::copy_from_slice(&raw[DATA_HEADER_LEN..]));
+        entry.received += 1;
+
+        if entry.received < frag_cnt {
+            return None;
+        }
+
+        let done = self.inflight.remove(&key)?;
+        let total_len: usize = done.parts.iter().flatten().map(Bytes::len).sum();
+        let mut merged = Vec::with_capacity(total_len);
+        for part in done.parts.into_iter().flatten() {
+            merged.extend_from_slice(&part);
+        }
+
+        let Some((label, payload)) = decode_logical_data(&merged) else {
+            self.metrics.datagrams_invalid += 1;
+            return None;
+        };
+
+        self.metrics.messages_reassembled += 1;
+        self.metrics.multi_packet_reassembled += 1;
+        Some(ReassembledData {
+            stream,
+            label,
+            binary: done.binary,
+            msg_seq,
+            payload,
+        })
+    }
+
+    fn enforce_stream_limit(&mut self, stream: StreamId) {
+        let mut count = 0usize;
+        let mut oldest: Option<(DataKey, Instant)> = None;
+        for (&key, item) in &self.inflight {
+            if key.stream != stream {
+                continue;
+            }
+            count += 1;
+            match oldest {
+                None => oldest = Some((key, item.created_at)),
+                Some((old_key, old_time))
+                    if (item.created_at, key.msg_seq) < (old_time, old_key.msg_seq) =>
+                {
+                    oldest = Some((key, item.created_at));
+                }
+                _ => {}
+            }
+        }
+        if count >= self.max_inflight_per_stream
+            && let Some((evict_key, _)) = oldest
+        {
+            self.inflight.remove(&evict_key);
+            self.metrics.messages_evicted_incomplete += 1;
+        }
+    }
+
+    pub fn evict_expired(&mut self, now: Instant) -> usize {
+        let max_age = self.max_age;
+        let before = self.inflight.len();
+        self.inflight
+            .retain(|_, item| now.saturating_duration_since(item.created_at) < max_age);
+        let removed = before - self.inflight.len();
+        self.metrics.messages_evicted_incomplete += removed as u64;
+        removed
+    }
+
+    pub fn next_timeout(&self) -> Option<Instant> {
+        self.inflight
+            .values()
+            .map(|item| item.created_at + self.max_age)
+            .min()
+    }
+
+    pub fn remove_stream(&mut self, stream: StreamId) -> usize {
+        let before = self.inflight.len();
+        self.inflight.retain(|key, _| key.stream != stream);
+        before - self.inflight.len()
+    }
+
+    pub fn metrics(&self) -> DataRelayMetrics {
+        let mut m = self.metrics.clone();
+        m.inflight_messages = self.inflight.len();
+        m
+    }
+}
+
+fn decode_logical_data(buf: &[u8]) -> Option<(String, Bytes)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let label_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    let payload_start = 2usize.checked_add(label_len)?;
+    if payload_start > buf.len() {
+        return None;
+    }
+    let label = std::str::from_utf8(&buf[2..payload_start]).ok()?.to_string();
+    let payload = Bytes::copy_from_slice(&buf[payload_start..]);
+    Some((label, payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,5 +955,54 @@ mod tests {
         wrong_type[0] = RELAY_TYPE_PLI;
         assert_eq!(decode_heartbeat(&wrong_type), None);
         assert_eq!(decode_heartbeat(&pkt[..12]), None);
+    }
+
+    #[test]
+    fn data_channel_single_packet_text_fast_path() {
+        let mut dr = DataReassembler::new(Duration::from_millis(150));
+        let now = Instant::now();
+        let pkts = fragment_data_message(StreamId(7), "events", false, 1, b"{\"move\":\"7g7f\"}")
+            .expect("fits in 1 packet");
+        assert_eq!(pkts.len(), 1);
+        assert!(pkts[0].len() <= MAX_UDP_PAYLOAD);
+
+        let msg = dr.push_datagram(&pkts[0], now).expect("immediate fast path");
+        assert_eq!(msg.stream, StreamId(7));
+        assert_eq!(msg.label, "events");
+        assert!(!msg.binary);
+        assert_eq!(msg.msg_seq, 1);
+        assert_eq!(msg.payload.as_ref(), b"{\"move\":\"7g7f\"}");
+        assert_eq!(dr.metrics().single_packet_fast_path, 1);
+    }
+
+    #[test]
+    fn data_channel_multi_packet_out_of_order_and_expiry() {
+        let mut dr = DataReassembler::new(Duration::from_millis(150));
+        let t0 = Instant::now();
+        let big: Vec<u8> = (0..3500usize).map(|i| (i % 251) as u8).collect();
+
+        let pkts = fragment_data_message(StreamId(2), "sync", true, 9, &big).unwrap();
+        assert_eq!(pkts.len(), 3);
+        for pkt in &pkts {
+            assert!(pkt.len() <= MAX_UDP_PAYLOAD);
+        }
+
+        // Out-of-order with duplicate chunk
+        assert!(dr.push_datagram(&pkts[2], t0).is_none());
+        assert!(dr.push_datagram(&pkts[0], t0).is_none());
+        assert!(dr.push_datagram(&pkts[0], t0).is_none());
+        let msg = dr.push_datagram(&pkts[1], t0).expect("completed");
+        assert!(msg.binary);
+        assert_eq!(msg.label, "sync");
+        assert_eq!(msg.payload.as_ref(), big.as_slice());
+        assert_eq!(dr.metrics().multi_packet_reassembled, 1);
+        assert_eq!(dr.metrics().datagrams_duplicate, 1);
+
+        // Incomplete message expires after max_age
+        let pkts2 = fragment_data_message(StreamId(2), "sync", true, 10, &big).unwrap();
+        assert!(dr.push_datagram(&pkts2[0], t0).is_none());
+        assert_eq!(dr.evict_expired(t0 + Duration::from_millis(149)), 0);
+        assert_eq!(dr.evict_expired(t0 + Duration::from_millis(150)), 1);
+        assert_eq!(dr.metrics().messages_evicted_incomplete, 1);
     }
 }

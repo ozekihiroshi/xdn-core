@@ -98,6 +98,7 @@ bash scripts/run-local.sh
 | `POST /control/edges/{id}/heartbeat` | HTTP 経由のハートビート＆負荷更新（通常の 13B UDP ハートビート `0x03` に加えて利用可） |
 | `DELETE /control/edges/{id}` | Edge を安全に解除し、`ForwardTable` から切り離し |
 | `GET /control/route/{stream_id}` | 最も負荷率の低い Edge の `whep_endpoint` を返却（空きなし時は `503`） |
+| `POST /control/streams/{stream_id}/data` | 全 Edge 経由で視聴者の DataChannel へ映像同期イベント（`{"label":"events","data":"..."}`）をブロードキャスト |
 
 ## 環境変数（すべて省略可）
 
@@ -131,7 +132,7 @@ bash scripts/run-local.sh
 - [x] **Step 1**：純 Sans I/O `core-router`（`pli` / `router` / `relay` / `metrics`）＋決定的単体テスト
 - [x] **Step 2**：`node-kit`（HTTP WHIP/WHEP＋`str0m` 固定コーデック）、`origin-node` ↔ `edge-node`、ブラウザ検証ページ、実 WebRTC E2E 結合テスト
 - [x] **Step 3-1**：動的制御プレーン（`EdgeRegistry`・`/control/edges`・`/control/route/{id}`・13B UDP ハートビート＆失効自動退去）
-- [ ] **Step 3-2**：映像同期 WebRTC DataChannel ファンアウト
+- [x] **Step 3-2**：映像同期 WebRTC DataChannel ファンアウト（`0x04` 分割リレー・配信元 DC＋`POST /control/streams/{id}/data` サーバ注入）
 - [ ] **Step 3-3**：`mio` イベント駆動ループ化（固定 sleep 廃止・最短起床）
 
 ## ライセンス

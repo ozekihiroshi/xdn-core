@@ -40,6 +40,7 @@
       <div class="card">Frames Decoded<b id="stFrames">0</b></div>
       <div class="card">PLI Sent<b id="stPli">0</b></div>
       <div class="card">Jitter Buffer (ms)<b id="stJitter">-</b></div>
+      <div class="card">DataChannel Rx<b id="stDc">0</b></div>
     </div>
 
     <pre id="log"></pre>
@@ -47,6 +48,7 @@
 
   <script>
     let pc = null;
+    let dcRxCount = 0;
     let sessionUrl = null;
     let statsTimer = null;
 
@@ -81,6 +83,14 @@
         pc = new RTCPeerConnection({ iceServers: [] });
         pc.addTransceiver("video", { direction: "recvonly" });
         pc.addTransceiver("audio", { direction: "recvonly" });
+        const dc = pc.createDataChannel("events");
+        dc.onopen = () => log("DataChannel 'events' open");
+        dc.onmessage = (ev) => {
+          dcRxCount++;
+          $("stDc").textContent = String(dcRxCount);
+          const preview = typeof ev.data === "string" ? ev.data : `[binary ${ev.data.byteLength}B]`;
+          log(`DC rx: ${preview}`);
+        };
 
         const remoteStream = new MediaStream();
         $("video").srcObject = remoteStream;
