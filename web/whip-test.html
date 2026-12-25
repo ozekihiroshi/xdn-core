@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>xdn-core · WHIP Browser Test Publisher</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 24px; background: #0f1419; color: #e6edf3; }
+    .wrap { max-width: 900px; margin: 0 auto; }
+    h1 { font-size: 1.35rem; margin: 0 0 8px; }
+    p { margin: 0 0 16px; color: #8b949e; font-size: 0.9rem; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    input { flex: 1 1 260px; padding: 8px 10px; border-radius: 6px; border: 1px solid #30363d; background: #161b22; color: #e6edf3; }
+    button { padding: 8px 16px; border-radius: 6px; border: 0; cursor: pointer; font-weight: 600; }
+    #startBtn { background: #1f6feb; color: #fff; }
+    #stopBtn { background: #da3633; color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    canvas { width: 100%; max-width: 640px; border-radius: 8px; border: 1px solid #30363d; display: block; }
+    pre { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 10px; font-size: 0.8rem; max-height: 180px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>xdn-core · WHIP Test Publisher (Canvas + Audio)</h1>
+    <p>Publish a live synthetic 30 fps clock canvas + silent/oscillator audio stream to <code>origin-node</code> without installing OBS.</p>
+    <div class="controls">
+      <input id="urlInput" type="text" value="http://127.0.0.1:8080/whip/1" placeholder="Origin WHIP URL" />
+      <input id="tokenInput" type="password" placeholder="Bearer token (optional)" />
+      <button id="startBtn">Start Publishing</button>
+      <button id="stopBtn" disabled>Stop</button>
+    </div>
+    <canvas id="canvas" width="640" height="360"></canvas>
+    <pre id="log"></pre>
+  </div>
+
+  <script>
+    let pc = null;
+    let sessionUrl = null;
+    let rafId = null;
+    let audioCtx = null;
+
+    const $ = (id) => document.getElementById(id);
+    const log = (msg) => {
+      const el = $("log");
+      el.textContent += `[${new Date().toISOString().slice(11, 23)}] ${msg}\n`;
+      el.scrollTop = el.scrollHeight;
+    };
+
+    function startCanvasLoop() {
+      const canvas = $("canvas");
+      const ctx = canvas.getContext("2d");
+      let frame = 0;
+      const draw = () => {
+        frame++;
+        ctx.fillStyle = "#111827";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        const x = 60 + ((frame * 4) % (canvas.width - 120));
+        ctx.fillStyle = "#22c55e";
+        ctx.beginPath();
+        ctx.arc(x, 220, 32, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "bold 36px monospace";
+        ctx.fillText("xdn-core WHIP", 32, 64);
+        ctx.font = "28px monospace";
+        ctx.fillStyle = "#38bdf8";
+        ctx.fillText(new Date().toISOString().slice(11, 23), 32, 118);
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "20px monospace";
+        ctx.fillText(`frame #${frame}`, 32, 156);
+
+        rafId = requestAnimationFrame(draw);
+      };
+      draw();
+      return canvas.captureStream(30);
+    }
+
+    async function waitIceGathering(peer) {
+      if (peer.iceGatheringState === "complete") return;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        const onChange = () => {
+          if (peer.iceGatheringState === "complete") {
+            clearTimeout(timer);
+            peer.removeEventListener("icegatheringstatechange", onChange);
+            resolve();
+          }
+        };
+        peer.addEventListener("icegatheringstatechange", onChange);
+      });
+    }
+
+    async function start() {
+      const endpoint = $("urlInput").value.trim();
+      const token = $("tokenInput").value.trim();
+      $("startBtn").disabled = true;
+
+      try {
+        const videoStream = startCanvasLoop();
+        audioCtx = new AudioContext();
+        const dest = audioCtx.createMediaStreamDestination();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        gain.gain.value = 0.0005; // near-silent keepalive audio
+        osc.frequency.value = 440;
+        osc.connect(gain).connect(dest);
+        osc.start();
+
+        pc = new RTCPeerConnection({ iceServers: [] });
+        const vTrack = videoStream.getVideoTracks()[0];
+        const aTrack = dest.stream.getAudioTracks()[0];
+        pc.addTransceiver(vTrack, { direction: "sendonly" });
+        pc.addTransceiver(aTrack, { direction: "sendonly" });
+
+        pc.oniceconnectionstatechange = () => log(`iceConnectionState = ${pc.iceConnectionState}`);
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await waitIceGathering(pc);
+
+        const headers = { "Content-Type": "application/sdp" };
+        if (token) headers["Authorization"] = `Bearer ${token}`;
+
+        log(`POST ${endpoint}`);
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: pc.localDescription.sdp,
+        });
+        if (!res.ok) {
+          throw new Error(`WHIP HTTP ${res.status}: ${await res.text()}`);
+        }
+
+        const loc = res.headers.get("Location");
+        if (loc) {
+          sessionUrl = new URL(loc, endpoint).toString();
+          log(`Session Location: ${sessionUrl}`);
+        }
+
+        const answerSdp = await res.text();
+        await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+        log("Publishing started");
+        $("stopBtn").disabled = false;
+      } catch (err) {
+        log(`ERROR: ${err.message}`);
+        await stop();
+      }
+    }
+
+    async function stop() {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (audioCtx) {
+        await audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+      if (sessionUrl) {
+        const token = $("tokenInput").value.trim();
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        await fetch(sessionUrl, { method: "DELETE", headers }).catch(() => {});
+        log(`DELETE ${sessionUrl}`);
+        sessionUrl = null;
+      }
+      if (pc) {
+        pc.close();
+        pc = null;
+      }
+      $("startBtn").disabled = false;
+      $("stopBtn").disabled = true;
+    }
+
+    $("startBtn").addEventListener("click", start);
+    $("stopBtn").addEventListener("click", stop);
+  </script>
+</body>
+</html>

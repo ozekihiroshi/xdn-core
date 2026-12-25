@@ -1,0 +1,9 @@
+[package]
+name = "node-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-router.workspace = true
+str0m.workspace = true

@@ -1,0 +1,485 @@
+//! Edge node runtime: receives MTU-fragmented UDP relay frames from Origin,
+//! reassembles them with `FrameReassembler`, fans out via `str0m` WHEP to local
+//! viewers with per-viewer Payload Type mapping, and runs 1st-stage PLI aggregation.
+
+use std::collections::HashMap;
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use core_router::{
+    CoreMetrics, ForwardTable, FrameReassembler, KeyframeKind, PliAggregator, StreamId, Target,
+    UpstreamAction, ViewerId, encode_pli,
+};
+use node_kit::{SignalingConfig, SignalingHandler, SignalingServer, build_fixed_rtc};
+use str0m::change::SdpOffer;
+use str0m::format::Codec;
+use str0m::media::{Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+
+#[derive(Debug, Clone)]
+pub struct EdgeConfig {
+    pub http_bind: SocketAddr,
+    pub viewer_udp_bind: SocketAddr,
+    /// Optional public UDP address advertised in SDP ICE host candidates.
+    pub public_udp_addr: Option<SocketAddr>,
+    pub relay_udp_bind: SocketAddr,
+    pub origin_relay_addr: SocketAddr,
+    pub pli_cooldown: Duration,
+    pub reassembly_max_age: Duration,
+    pub bearer_token: Option<String>,
+}
+
+impl Default for EdgeConfig {
+    fn default() -> Self {
+        Self {
+            http_bind: "127.0.0.1:8081".parse().unwrap(),
+            viewer_udp_bind: "127.0.0.1:11000".parse().unwrap(),
+            public_udp_addr: None,
+            relay_udp_bind: "127.0.0.1:11001".parse().unwrap(),
+            origin_relay_addr: "127.0.0.1:10001".parse().unwrap(),
+            pli_cooldown: Duration::from_millis(200),
+            reassembly_max_age: Duration::from_millis(150),
+            bearer_token: None,
+        }
+    }
+}
+
+struct ViewerSession {
+    rtc: Rtc,
+    stream: StreamId,
+    /// Video and audio tracks are kept strictly separate so multi-track SDP offers
+    /// never overwrite one another.
+    video: Option<(Mid, Pt)>,
+    audio: Option<(Mid, Pt)>,
+    mid_to_stream: HashMap<Mid, StreamId>,
+    connected: bool,
+    sent_initial_pli: bool,
+}
+
+struct EdgeState {
+    viewer_sock: UdpSocket,
+    public_udp_addr: SocketAddr,
+    relay_sock: UdpSocket,
+    origin_relay_addr: SocketAddr,
+    next_viewer_id: u64,
+    viewers: HashMap<ViewerId, ViewerSession>,
+    addr_to_viewer: HashMap<SocketAddr, ViewerId>,
+    routes: ForwardTable,
+    pli: PliAggregator,
+    reassembler: FrameReassembler,
+    frames_written_to_viewers: u64,
+}
+
+impl EdgeState {
+    fn accept_whep_offer(
+        &mut self,
+        stream: StreamId,
+        offer_sdp: &str,
+        now: Instant,
+    ) -> Result<(u64, String), String> {
+        let mut rtc = build_fixed_rtc(now);
+        let candidate = Candidate::host(self.public_udp_addr, "udp")
+            .map_err(|e| format!("invalid host candidate: {e}"))?;
+        rtc.add_local_candidate(candidate);
+
+        let offer = SdpOffer::from_sdp_string(offer_sdp)
+            .map_err(|e| format!("invalid SDP offer: {e}"))?;
+        let answer = rtc
+            .sdp_api()
+            .accept_offer(offer)
+            .map_err(|e| format!("failed to accept WHEP offer: {e}"))?;
+
+        self.next_viewer_id += 1;
+        let viewer_id = ViewerId(self.next_viewer_id);
+
+        self.viewers.insert(
+            viewer_id,
+            ViewerSession {
+                rtc,
+                stream,
+                video: None,
+                audio: None,
+                mid_to_stream: HashMap::new(),
+                connected: false,
+                sent_initial_pli: false,
+            },
+        );
+        self.routes
+            .subscribe(stream, Target::LocalViewer(viewer_id));
+
+        // Initial drain captures `Event::MediaAdded` and resolves per-viewer video/audio PTs.
+        let _ = self.drain_viewer(viewer_id, now);
+
+        Ok((viewer_id.0, answer.to_sdp_string()))
+    }
+
+    fn remove_viewer(&mut self, viewer_id: ViewerId) -> bool {
+        let existed = self.viewers.remove(&viewer_id).is_some();
+        if existed {
+            self.addr_to_viewer.retain(|_, v| *v != viewer_id);
+            self.routes
+                .remove_target_from_all(Target::LocalViewer(viewer_id));
+        }
+        existed
+    }
+
+    fn send_upstream_pli(&self, stream: StreamId) {
+        let pkt = encode_pli(stream);
+        let _ = self.relay_sock.send_to(&pkt, self.origin_relay_addr);
+    }
+
+    fn request_upstream_pli(&mut self, stream: StreamId, kind: KeyframeKind, now: Instant) {
+        if let UpstreamAction::EmitPli { stream } = self.pli.on_keyframe_request(stream, kind, now)
+        {
+            self.send_upstream_pli(stream);
+        }
+    }
+
+    fn bind_media_track(session: &mut ViewerSession, mid: Mid, kind: MediaKind) {
+        let Some(writer) = session.rtc.writer(mid) else {
+            return;
+        };
+        match kind {
+            MediaKind::Video => {
+                let pt = writer
+                    .payload_params()
+                    .find(|p| p.spec().codec == Codec::H264)
+                    .map(|p| p.pt());
+                if let Some(pt) = pt {
+                    session.video = Some((mid, pt));
+                    session.mid_to_stream.insert(mid, session.stream);
+                }
+            }
+            MediaKind::Audio => {
+                let pt = writer
+                    .payload_params()
+                    .find(|p| p.spec().codec == Codec::Opus)
+                    .map(|p| p.pt());
+                if let Some(pt) = pt {
+                    session.audio = Some((mid, pt));
+                    session.mid_to_stream.insert(mid, session.stream);
+                }
+            }
+        }
+    }
+
+    fn drain_viewer(&mut self, viewer_id: ViewerId, now: Instant) -> Option<Instant> {
+        loop {
+            let output = {
+                let session = self.viewers.get_mut(&viewer_id)?;
+                match session.rtc.poll_output() {
+                    Ok(out) => out,
+                    Err(_) => return None,
+                }
+            };
+
+            match output {
+                Output::Timeout(deadline) => return Some(deadline),
+                Output::Transmit(transmit) => {
+                    let _ = self
+                        .viewer_sock
+                        .send_to(&transmit.contents, transmit.destination);
+                }
+                Output::Event(event) => match event {
+                    Event::MediaAdded(added) => {
+                        if let Some(session) = self.viewers.get_mut(&viewer_id) {
+                            Self::bind_media_track(session, added.mid, added.kind);
+                        }
+                    }
+                    Event::Connected => {
+                        let mut trigger_initial_pli = None;
+                        if let Some(session) = self.viewers.get_mut(&viewer_id) {
+                            session.connected = true;
+                            if !session.sent_initial_pli && session.video.is_some() {
+                                session.sent_initial_pli = true;
+                                trigger_initial_pli = Some(session.stream);
+                            }
+                        }
+                        if let Some(stream) = trigger_initial_pli {
+                            self.request_upstream_pli(stream, KeyframeKind::Pli, now);
+                        }
+                    }
+                    Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                        if let Some(session) = self.viewers.get_mut(&viewer_id) {
+                            session.connected = false;
+                        }
+                    }
+                    Event::KeyframeRequest(req) => {
+                        let stream = self
+                            .viewers
+                            .get(&viewer_id)
+                            .and_then(|s| s.mid_to_stream.get(&req.mid))
+                            .copied();
+                        if let Some(stream) = stream {
+                            let kind = match req.kind {
+                                KeyframeRequestKind::Pli => KeyframeKind::Pli,
+                                KeyframeRequestKind::Fir => KeyframeKind::Fir,
+                            };
+                            self.request_upstream_pli(stream, kind, now);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn handle_viewer_datagram(&mut self, raw: &[u8], src: SocketAddr, now: Instant) {
+        let Ok(local) = self.viewer_sock.local_addr() else {
+            return;
+        };
+        let Ok(receive) = Receive::new(Protocol::Udp, src, local, raw) else {
+            return;
+        };
+        let input = Input::Receive(now, receive);
+
+        if let Some(&viewer_id) = self.addr_to_viewer.get(&src)
+            && let Some(session) = self.viewers.get_mut(&viewer_id)
+            && session.rtc.accepts(&input)
+        {
+            let _ = session.rtc.handle_input(input);
+            let _ = self.drain_viewer(viewer_id, now);
+            return;
+        }
+
+        // Unknown sender (initial STUN binding or NAT rebinding): probe sessions via `accepts`.
+        let matched = self
+            .viewers
+            .iter()
+            .find(|(_, session)| session.rtc.accepts(&input))
+            .map(|(&id, _)| id);
+
+        if let Some(viewer_id) = matched {
+            self.addr_to_viewer.insert(src, viewer_id);
+            if let Some(session) = self.viewers.get_mut(&viewer_id) {
+                let _ = session.rtc.handle_input(input);
+            }
+            let _ = self.drain_viewer(viewer_id, now);
+        }
+    }
+
+    fn handle_relay_packet(&mut self, raw: &[u8], now: Instant) {
+        let Some(frame) = self.reassembler.push_datagram(raw, now) else {
+            return;
+        };
+
+        if frame.is_keyframe {
+            self.pli.on_keyframe_arrived(frame.stream, now);
+        }
+
+        let Some(freq) = Frequency::new(frame.clock_rate) else {
+            return;
+        };
+        let media_time = MediaTime::new(frame.rtp_ts, freq);
+        // Share a single Arc<[u8]> across all local viewers without per-viewer copying.
+        let shared_arc: Arc<[u8]> = Arc::from(frame.payload.as_ref());
+
+        let mut target_viewers = Vec::new();
+        self.routes
+            .fanout_each(frame.stream, &frame.payload, |target, _| {
+                if let Target::LocalViewer(viewer_id) = target {
+                    target_viewers.push(viewer_id);
+                }
+            });
+
+        for viewer_id in target_viewers {
+            let mut wrote = false;
+            if let Some(session) = self.viewers.get_mut(&viewer_id)
+                && session.connected
+            {
+                let track = if frame.is_video {
+                    session.video
+                } else {
+                    session.audio
+                };
+                if let Some((mid, pt)) = track
+                    && let Some(writer) = session.rtc.writer(mid)
+                    && writer
+                        .write(pt, now, media_time, Arc::clone(&shared_arc))
+                        .is_ok()
+                {
+                    wrote = true;
+                    self.frames_written_to_viewers += 1;
+                }
+            }
+            if wrote {
+                let _ = self.drain_viewer(viewer_id, now);
+            }
+        }
+    }
+}
+
+impl SignalingHandler for EdgeState {
+    fn on_offer(&mut self, stream: StreamId, offer_sdp: &str) -> Result<(u64, String), String> {
+        self.accept_whep_offer(stream, offer_sdp, Instant::now())
+    }
+
+    fn on_delete(&mut self, stream: StreamId, session_id: u64) -> bool {
+        let viewer_id = ViewerId(session_id);
+        let matches = self
+            .viewers
+            .get(&viewer_id)
+            .is_some_and(|v| v.stream == stream);
+        if matches {
+            self.remove_viewer(viewer_id)
+        } else {
+            false
+        }
+    }
+
+    fn metrics_json(&self) -> String {
+        let m = CoreMetrics::snapshot(&self.pli, &self.reassembler, &self.routes);
+        format!(
+            "{{\"node\":\"edge\",\"viewers\":{},\"active_streams\":{},\"active_targets\":{},\"frames_reassembled\":{},\"single_packet_fast_path\":{},\"multi_packet_reassembled\":{},\"frames_evicted_incomplete\":{},\"frames_written_to_viewers\":{},\"pli_received\":{},\"pli_emitted\":{},\"pli_suppressed\":{},\"pli_cancelled_by_keyframe\":{}}}",
+            self.viewers.len(),
+            m.active_streams,
+            m.active_targets,
+            m.relay.frames_reassembled,
+            m.relay.single_packet_fast_path,
+            m.relay.multi_packet_reassembled,
+            m.relay.frames_evicted_incomplete,
+            self.frames_written_to_viewers,
+            m.pli.received,
+            m.pli.emitted,
+            m.pli.suppressed,
+            m.pli.cancelled_by_keyframe,
+        )
+    }
+}
+
+pub struct EdgeRuntime {
+    signaling: SignalingServer,
+    state: EdgeState,
+    recv_buf: Vec<u8>,
+}
+
+impl EdgeRuntime {
+    pub fn bind(config: EdgeConfig) -> io::Result<Self> {
+        let viewer_sock = UdpSocket::bind(config.viewer_udp_bind)?;
+        viewer_sock.set_nonblocking(true)?;
+        let public_udp_addr = config.public_udp_addr.unwrap_or(viewer_sock.local_addr()?);
+
+        let relay_sock = UdpSocket::bind(config.relay_udp_bind)?;
+        relay_sock.set_nonblocking(true)?;
+
+        let signaling = SignalingServer::bind(
+            config.http_bind,
+            SignalingConfig::new("whep").with_bearer_token(config.bearer_token),
+        )?;
+
+        Ok(Self {
+            signaling,
+            state: EdgeState {
+                viewer_sock,
+                public_udp_addr,
+                relay_sock,
+                origin_relay_addr: config.origin_relay_addr,
+                next_viewer_id: 0,
+                viewers: HashMap::new(),
+                addr_to_viewer: HashMap::new(),
+                routes: ForwardTable::new(),
+                pli: PliAggregator::new(config.pli_cooldown),
+                reassembler: FrameReassembler::new(config.reassembly_max_age),
+                frames_written_to_viewers: 0,
+            },
+            recv_buf: vec![0u8; 4096],
+        })
+    }
+
+    pub fn http_addr(&self) -> io::Result<SocketAddr> {
+        self.signaling.local_addr()
+    }
+
+    pub fn viewer_udp_addr(&self) -> io::Result<SocketAddr> {
+        self.state.viewer_sock.local_addr()
+    }
+
+    pub fn relay_udp_addr(&self) -> io::Result<SocketAddr> {
+        self.state.relay_sock.local_addr()
+    }
+
+    pub fn metrics(&self) -> CoreMetrics {
+        CoreMetrics::snapshot(
+            &self.state.pli,
+            &self.state.reassembler,
+            &self.state.routes,
+        )
+    }
+
+    /// Execute one non-blocking tick of signaling, relay media, viewer UDP, and timers.
+    pub fn step(&mut self, now: Instant) {
+        // 1) Non-blocking HTTP WHEP signaling
+        self.signaling.poll(&mut self.state);
+
+        // 2) Upstream media fragments from Origin
+        loop {
+            match self.state.relay_sock.recv(&mut self.recv_buf) {
+                Ok(n) => {
+                    let pkt = self.recv_buf[..n].to_vec();
+                    self.state.handle_relay_packet(&pkt, now);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+
+        // 3) WebRTC UDP packets from WHEP viewers
+        loop {
+            match self.state.viewer_sock.recv_from(&mut self.recv_buf) {
+                Ok((n, src)) => {
+                    let pkt = self.recv_buf[..n].to_vec();
+                    self.state.handle_viewer_datagram(&pkt, src, now);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+
+        // 4) Drive str0m viewer timeouts and prune disconnected sessions
+        let viewer_ids: Vec<ViewerId> = self.state.viewers.keys().copied().collect();
+        for viewer_id in viewer_ids {
+            if let Some(deadline) = self.state.drain_viewer(viewer_id, now)
+                && deadline <= now
+            {
+                if let Some(session) = self.state.viewers.get_mut(&viewer_id) {
+                    let _ = session.rtc.handle_input(Input::Timeout(now));
+                }
+                let _ = self.state.drain_viewer(viewer_id, now);
+            }
+            let dead = self
+                .state
+                .viewers
+                .get(&viewer_id)
+                .is_some_and(|v| !v.rtc.is_alive());
+            if dead {
+                self.state.remove_viewer(viewer_id);
+            }
+        }
+
+        // 5) Evict expired incomplete frames and trigger PLI recovery for lost video frames
+        for evicted in self.state.reassembler.evict_expired(now) {
+            if evicted.is_video {
+                self.state
+                    .request_upstream_pli(evicted.stream, KeyframeKind::Pli, now);
+            }
+        }
+
+        // 6) Flush trailing aggregated PLIs when cooldown expires
+        for action in self.state.pli.poll_timeout(now) {
+            if let UpstreamAction::EmitPli { stream } = action {
+                self.state.send_upstream_pli(stream);
+            }
+        }
+    }
+
+    pub fn run(&mut self) -> ! {
+        let tick = Duration::from_millis(2);
+        loop {
+            self.step(Instant::now());
+            std::thread::sleep(tick);
+        }
+    }
+}

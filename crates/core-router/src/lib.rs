@@ -1,0 +1,22 @@
+//! Pure Sans I/O core for ultra-low-latency Origin -> Edge dynamic fanout
+//! and multi-stage PLI/FIR keyframe request aggregation.
+//!
+//! Design invariants:
+//! - No sockets, no HTTP, no async runtime, no WebRTC (`str0m`) dependency.
+//! - No application-domain concepts (rooms, seats, auth, billing).
+//! - All time-dependent transitions take an explicit `now: std::time::Instant`.
+
+pub mod metrics;
+pub mod pli;
+pub mod relay;
+pub mod router;
+
+pub use metrics::CoreMetrics;
+pub use pli::{EdgeId, KeyframeKind, PliAggregator, PliMetrics, StreamId, UpstreamAction, ViewerId};
+pub use relay::{
+    EvictedFrame, FLAG_KEYFRAME, FLAG_VIDEO, FragmentError, FrameReassembler, MAX_CHUNK_LEN,
+    MAX_FRAGMENTS, MAX_FRAME_PAYLOAD_LEN, MAX_UDP_PAYLOAD, MEDIA_HEADER_LEN, PLI_PACKET_LEN,
+    RELAY_TYPE_MEDIA, RELAY_TYPE_PLI, ReassembledFrame, RelayMetrics, decode_pli, encode_pli,
+    fragment_media_frame,
+};
+pub use router::{ForwardTable, Target};

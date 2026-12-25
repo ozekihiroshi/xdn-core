@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>xdn-core · WHEP Viewer</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 24px; background: #0f1419; color: #e6edf3; }
+    .wrap { max-width: 900px; margin: 0 auto; }
+    h1 { font-size: 1.35rem; margin: 0 0 16px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    input { flex: 1 1 260px; padding: 8px 10px; border-radius: 6px; border: 1px solid #30363d; background: #161b22; color: #e6edf3; }
+    button { padding: 8px 16px; border-radius: 6px; border: 0; cursor: pointer; font-weight: 600; }
+    #connectBtn { background: #238636; color: #fff; }
+    #disconnectBtn { background: #da3633; color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    video { width: 100%; max-height: 520px; background: #000; border-radius: 8px; border: 1px solid #30363d; }
+    .meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-top: 12px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 10px; font-size: 0.85rem; }
+    .card b { display: block; font-size: 1.05rem; margin-top: 4px; color: #58a6ff; }
+    pre { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 10px; font-size: 0.8rem; max-height: 180px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>xdn-core · WHEP Viewer</h1>
+    <div class="controls">
+      <input id="urlInput" type="text" value="http://127.0.0.1:8081/whep/1" placeholder="Edge WHEP URL" />
+      <input id="tokenInput" type="password" placeholder="Bearer token (optional)" />
+      <button id="connectBtn">Connect</button>
+      <button id="disconnectBtn" disabled>Disconnect</button>
+    </div>
+
+    <video id="video" autoplay playsinline muted controls></video>
+
+    <div class="meta">
+      <div class="card">ICE State<b id="stIce">idle</b></div>
+      <div class="card">Video Packets Rx<b id="stPkts">0</b></div>
+      <div class="card">Frames Decoded<b id="stFrames">0</b></div>
+      <div class="card">PLI Sent<b id="stPli">0</b></div>
+      <div class="card">Jitter Buffer (ms)<b id="stJitter">-</b></div>
+    </div>
+
+    <pre id="log"></pre>
+  </div>
+
+  <script>
+    let pc = null;
+    let sessionUrl = null;
+    let statsTimer = null;
+
+    const $ = (id) => document.getElementById(id);
+    const log = (msg) => {
+      const el = $("log");
+      el.textContent += `[${new Date().toISOString().slice(11, 23)}] ${msg}\n`;
+      el.scrollTop = el.scrollHeight;
+    };
+
+    async function waitIceGathering(peer) {
+      if (peer.iceGatheringState === "complete") return;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        const onChange = () => {
+          if (peer.iceGatheringState === "complete") {
+            clearTimeout(timer);
+            peer.removeEventListener("icegatheringstatechange", onChange);
+            resolve();
+          }
+        };
+        peer.addEventListener("icegatheringstatechange", onChange);
+      });
+    }
+
+    async function connect() {
+      const endpoint = $("urlInput").value.trim();
+      const token = $("tokenInput").value.trim();
+      $("connectBtn").disabled = true;
+
+      try {
+        pc = new RTCPeerConnection({ iceServers: [] });
+        pc.addTransceiver("video", { direction: "recvonly" });
+        pc.addTransceiver("audio", { direction: "recvonly" });
+
+        const remoteStream = new MediaStream();
+        $("video").srcObject = remoteStream;
+
+        pc.ontrack = (ev) => {
+          log(`ontrack: ${ev.track.kind}`);
+          remoteStream.addTrack(ev.track);
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          $("stIce").textContent = pc.iceConnectionState;
+          log(`iceConnectionState = ${pc.iceConnectionState}`);
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await waitIceGathering(pc);
+
+        const headers = { "Content-Type": "application/sdp" };
+        if (token) headers["Authorization"] = `Bearer ${token}`;
+
+        log(`POST ${endpoint}`);
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: pc.localDescription.sdp,
+        });
+        if (!res.ok) {
+          throw new Error(`WHEP HTTP ${res.status}: ${await res.text()}`);
+        }
+
+        const loc = res.headers.get("Location");
+        if (loc) {
+          sessionUrl = new URL(loc, endpoint).toString();
+          log(`Session Location: ${sessionUrl}`);
+        }
+
+        const answerSdp = await res.text();
+        await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+        log("Remote answer applied");
+
+        $("disconnectBtn").disabled = false;
+        statsTimer = setInterval(pollStats, 1000);
+      } catch (err) {
+        log(`ERROR: ${err.message}`);
+        await disconnect();
+      }
+    }
+
+    async function pollStats() {
+      if (!pc) return;
+      const stats = await pc.getStats();
+      stats.forEach((report) => {
+        if (report.type === "inbound-rtp" && report.kind === "video") {
+          $("stPkts").textContent = String(report.packetsReceived ?? 0);
+          $("stFrames").textContent = String(report.framesDecoded ?? 0);
+          $("stPli").textContent = String(report.pliCount ?? 0);
+          if (report.jitterBufferDelay && report.jitterBufferEmittedCount) {
+            const ms = (report.jitterBufferDelay / report.jitterBufferEmittedCount) * 1000;
+            $("stJitter").textContent = ms.toFixed(1);
+          }
+        }
+      });
+    }
+
+    async function disconnect() {
+      if (statsTimer) {
+        clearInterval(statsTimer);
+        statsTimer = null;
+      }
+      if (sessionUrl) {
+        const token = $("tokenInput").value.trim();
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        try {
+          await fetch(sessionUrl, { method: "DELETE", headers });
+          log(`DELETE ${sessionUrl}`);
+        } catch (_) {}
+        sessionUrl = null;
+      }
+      if (pc) {
+        pc.close();
+        pc = null;
+      }
+      $("video").srcObject = null;
+      $("stIce").textContent = "closed";
+      $("connectBtn").disabled = false;
+      $("disconnectBtn").disabled = true;
+    }
+
+    $("connectBtn").addEventListener("click", connect);
+    $("disconnectBtn").addEventListener("click", disconnect);
+  </script>
+</body>
+</html>

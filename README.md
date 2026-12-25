@@ -1,0 +1,126 @@
+# xdn-core
+
+[日本語 (Japanese)](README.ja.md)
+
+A minimal, service-agnostic **ultra-low-latency (<250 ms) Origin → Edge dynamic fanout and multi-stage PLI aggregation engine** written in Rust with a strict **Sans I/O** architecture on top of [`str0m`](https://docs.rs/str0m).
+
+Inspired by the core real-time strength of Red5 Pro's XDN (Experience Delivery Network) — dynamic Origin → Edge fanout and upstream keyframe protection — reinvented as a lightweight, GC-free Rust workspace without JVM warm-up or tail-latency spikes.
+
+---
+
+## Core Design Principles
+
+1. **Pure Sans I/O Core (`core-router`)**: Zero sockets, zero HTTP, zero async runtime, zero `str0m` dependency. Every state transition is a deterministic function of `(input, now: Instant) -> Action`, making 10,000-viewer PLI bursts and packet loss reproducible in milliseconds with unit tests.
+2. **Service-Agnostic Boundaries**: No application concepts (rooms, seats, user accounts, billing) exist inside `core-router`. The core routes opaque `StreamId`, `Target`, and reference-counted `Bytes` payloads.
+3. **2-Stage PLI / FIR Aggregation**: Identical `PliAggregator` instances run at both Edge and Origin nodes. Thousands of simultaneous viewer keyframe requests collapse to at most one upstream PLI per cooldown interval, and arriving keyframes cancel redundant pending PLIs.
+4. **MTU-Safe Origin ↔ Edge UDP Relay**: Frames larger than 1,200 bytes (such as H.264 IDR keyframes) are fragmented with a fixed 28-byte header and reassembled out-of-order on the Edge with bounded latency (`max_age`) and automatic PLI recovery on video frame drops.
+5. **Low-Friction Build**: Uses `str0m`'s `rust-crypto` feature (`default-features = false, features = ["rust-crypto"]`), avoiding `cmake` and `openssl-dev` dependencies on Linux.
+
+---
+
+## Architecture & Workspace Layout
+
+```text
+xdn-core/
+├── Cargo.toml
+├── README.md                 # English overview (this file)
+├── README.ja.md              # Japanese overview
+├── docs/
+│   └── architecture.md       # Detailed layer boundaries & 28B/9B wire protocol (JP)
+├── web/
+│   ├── whip-test.html        # Browser WHIP test publisher (Canvas + WebAudio, no OBS needed)
+│   └── whep-test.html        # Browser WHEP viewer with live WebRTC stats
+└── crates/
+    ├── core-router/          # Pure Sans I/O core (bytes only): pli / router / relay / metrics
+    ├── node-kit/             # Shared I/O & WebRTC helpers: HTTP WHIP/WHEP + str0m codec pinning
+    ├── origin-node/          # WHIP ingest -> MTU-fragmented UDP relay -> Edges + 2nd-stage PLI
+    └── edge-node/            # UDP relay reassembly -> WHEP fanout to viewers + 1st-stage PLI
+```
+
+```text
+WHIP Publisher (OBS / Browser)
+   │  POST /whip/{id} + WebRTC UDP (H.264 42e01f + Opus)
+   ▼
+origin-node  ──[ 28B header + <=1172B chunks (UDP <=1200B) ]──▶  edge-node  ──▶  WHEP Viewers
+             ◀─[ 9B aggregated PLI (0x01 + stream_id)       ]──             ◀──  PLI / FIR
+```
+
+---
+
+## Quick Start
+
+### 1. Build and Run All Tests (Unit + Real WebRTC E2E)
+
+Requires Rust 1.89+ (Edition 2024).
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+> **WSL2 tip**: If the repo lives under `/mnt/d/`, set `CARGO_TARGET_DIR="$HOME/.cache/cargo-target/xdn-core"` to build on the Linux filesystem at full speed.
+
+What `cargo test --workspace` verifies:
+- **`core-router` (25 tests)**: 10,000-viewer PLI burst collapse, 2-stage Edge → Origin PLI aggregation, keyframe cancellation, 45 KB MTU fragmentation/reassembly, out-of-order & duplicate chunks, missing-fragment timeout eviction, zero-copy `Bytes` fanout, `CoreMetrics` snapshots.
+- **`node-kit` (3 tests)**: Strict H.264 Constrained Baseline (`42e01f`, `packetization-mode=1`) + Opus codec pinning, Annex-B IDR/SPS scanner, HTTP/1.1 WHIP/WHEP `OPTIONS`/`POST`/`DELETE`/`GET /metrics` and Bearer token auth.
+- **`edge-node` E2E (`e2e_origin_edge`)**: Real `str0m` WHIP Publisher → `origin-node` → fragmented UDP relay → `edge-node` → real `str0m` WHEP Viewer over localhost ICE/DTLS/SRTP, verifying real PLI propagation back to the publisher, >MTU H.264 IDR keyframe + Opus delivery, and clean `DELETE` teardown.
+
+### 2. Run Origin & Edge Locally
+
+Terminal 1 (`origin-node` — listens on `127.0.0.1:8080/whip/{id}`):
+
+```bash
+cargo run -p origin-node
+```
+
+Terminal 2 (`edge-node` — listens on `127.0.0.1:8081/whep/{id}`):
+
+```bash
+cargo run -p edge-node
+```
+
+Inspect live JSON metrics anytime:
+- `curl http://127.0.0.1:8080/metrics`
+- `curl http://127.0.0.1:8081/metrics`
+
+### 3. Stream with OBS Studio or Browser Test Pages
+
+**Option A — Browser-only test (no OBS required):**
+1. Open `web/whip-test.html` in Chrome/Edge and click **Start Publishing** (`http://127.0.0.1:8080/whip/1`).
+2. Open `web/whep-test.html` in another tab and click **Connect** (`http://127.0.0.1:8081/whep/1`).
+
+**Option B — OBS Studio WHIP:**
+1. **Settings → Stream**: Service = `WHIP`, Server = `http://127.0.0.1:8080/whip/1` (set Bearer Token if `XDN_BEARER_TOKEN` is configured).
+2. **Settings → Output (Advanced)**: Encoder = `x264`, Rate Control = `CBR` (~2500 Kbps), Keyframe Interval = `1 s`, Profile = `baseline`, Tune = `zerolatency`.
+3. Open `web/whep-test.html` and click **Connect**.
+
+---
+
+## Configuration (Environment Variables)
+
+| Node | Variable | Default |
+|---|---|---|
+| `origin-node` | `XDN_ORIGIN_HTTP` | `127.0.0.1:8080` |
+| `origin-node` | `XDN_ORIGIN_INGEST_UDP` | `127.0.0.1:10000` |
+| `origin-node` | `XDN_ORIGIN_PUBLIC_UDP` | same as ingest UDP |
+| `origin-node` | `XDN_ORIGIN_RELAY_UDP` | `127.0.0.1:10001` |
+| `origin-node` | `XDN_EDGE_ADDR` | `127.0.0.1:11001` (comma-separated) |
+| `edge-node` | `XDN_EDGE_HTTP` | `127.0.0.1:8081` |
+| `edge-node` | `XDN_EDGE_VIEWER_UDP` | `127.0.0.1:11000` |
+| `edge-node` | `XDN_EDGE_PUBLIC_UDP` | same as viewer UDP |
+| `edge-node` | `XDN_EDGE_RELAY_UDP` | `127.0.0.1:11001` |
+| `edge-node` | `XDN_ORIGIN_RELAY_ADDR` | `127.0.0.1:10001` |
+| Both | `XDN_BEARER_TOKEN` | unset (auth disabled) |
+
+---
+
+## Roadmap
+
+- [x] **Step 0**: Workspace scaffold & architecture specification
+- [x] **Step 1**: Pure Sans I/O `core-router` (`pli` / `router` / `relay` / `metrics`) + deterministic unit tests
+- [x] **Step 2**: `node-kit` (HTTP WHIP/WHEP + `str0m` fixed codec pinning), `origin-node` ↔ `edge-node`, browser test pages, and real WebRTC E2E test
+- [ ] **Step 3**: Dynamic control plane & external app adapter boundary (auth hooks, Edge auto-registration, DataChannel sync, `mio`/epoll wakeup loop)
+
+## License
+
+Dual-licensed under [MIT](https://opensource.org/licenses/MIT) or [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
