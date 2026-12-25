@@ -367,7 +367,9 @@ impl EdgeRuntime {
 
         let signaling = SignalingServer::bind(
             config.http_bind,
-            SignalingConfig::new("whep").with_bearer_token(config.bearer_token),
+            SignalingConfig::new("whep")
+                .with_bearer_token(config.bearer_token)
+                .with_index_html(include_str!("../../../web/whep-test.html")),
         )?;
 
         Ok(Self {

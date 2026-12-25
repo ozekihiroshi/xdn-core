@@ -25,6 +25,8 @@ pub struct SignalingConfig {
     pub bearer_token: Option<String>,
     /// Per-accepted-connection read/write timeout so slow clients never stall the loop.
     pub io_timeout: Duration,
+    /// Optional HTML page served at `GET /` for zero-CORS local testing.
+    pub index_html: Option<&'static str>,
 }
 
 impl SignalingConfig {
@@ -33,11 +35,17 @@ impl SignalingConfig {
             prefix: prefix.into(),
             bearer_token: None,
             io_timeout: Duration::from_millis(250),
+            index_html: None,
         }
     }
 
     pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
         self.bearer_token = token;
+        self
+    }
+
+    pub fn with_index_html(mut self, html: &'static str) -> Self {
+        self.index_html = Some(html);
         self
     }
 }
@@ -105,6 +113,13 @@ impl SignalingServer {
 
         if req.method == "OPTIONS" {
             let _ = write_response(stream, 204, "No Content", "text/plain", None, "");
+            return;
+        }
+
+        if req.method == "GET" && (path == "/" || path == "/index.html")
+            && let Some(html) = self.config.index_html
+        {
+            let _ = write_response(stream, 200, "OK", "text/html; charset=utf-8", None, html);
             return;
         }
 
@@ -280,6 +295,7 @@ fn write_response(
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
          Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
          Access-Control-Expose-Headers: Location\r\n\

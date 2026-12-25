@@ -67,17 +67,13 @@ What `cargo test --workspace` verifies:
 
 ### 2. Run Origin & Edge Locally
 
-Terminal 1 (`origin-node` — listens on `127.0.0.1:8080/whip/{id}`):
+Start both nodes together in one terminal:
 
 ```bash
-cargo run -p origin-node
+bash scripts/run-local.sh
 ```
 
-Terminal 2 (`edge-node` — listens on `127.0.0.1:8081/whep/{id}`):
-
-```bash
-cargo run -p edge-node
-```
+Or run them separately in two terminals (`cargo run -p origin-node` and `cargo run -p edge-node`).
 
 Inspect live JSON metrics anytime:
 - `curl http://127.0.0.1:8080/metrics`
@@ -86,8 +82,8 @@ Inspect live JSON metrics anytime:
 ### 3. Stream with OBS Studio or Browser Test Pages
 
 **Option A — Browser-only test (no OBS required):**
-1. Open `web/whip-test.html` in Chrome/Edge and click **Start Publishing** (`http://127.0.0.1:8080/whip/1`).
-2. Open `web/whep-test.html` in another tab and click **Connect** (`http://127.0.0.1:8081/whep/1`).
+1. Open `http://127.0.0.1:8080/` in Chrome/Edge and click **Start Publishing** (`POST /whip/1`).
+2. Open `http://127.0.0.1:8081/` in another tab and click **Connect** (`POST /whep/1`).
 
 **Option B — OBS Studio WHIP:**
 1. **Settings → Stream**: Service = `WHIP`, Server = `http://127.0.0.1:8080/whip/1` (set Bearer Token if `XDN_BEARER_TOKEN` is configured).

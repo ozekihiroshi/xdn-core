@@ -61,15 +61,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ### 2. ローカルで Origin / Edge を起動
 
-ターミナル 1（Origin：`http://127.0.0.1:8080/whip/{stream_id}`）：
+1 コマンドで両方まとめて起動（`Ctrl+C` で両方停止）：
 ```bash
-cargo run -p origin-node
+bash scripts/run-local.sh
 ```
 
-ターミナル 2（Edge：`http://127.0.0.1:8081/whep/{stream_id}`）：
-```bash
-cargo run -p edge-node
-```
+（別々のターミナルで `cargo run -p origin-node` / `cargo run -p edge-node` として起動することもできます）
 
 稼働中メトリクス（JSON）の確認：
 - `curl http://127.0.0.1:8080/metrics`
@@ -78,8 +75,8 @@ cargo run -p edge-node
 ### 3. ブラウザまたは OBS Studio で疎通確認
 
 **方法 A：ブラウザだけで試す（OBS 不要）**
-1. Chrome / Edge で `web/whip-test.html` を開き **Start Publishing**（`http://127.0.0.1:8080/whip/1`）。
-2. 別タブで `web/whep-test.html` を開き **Connect**（`http://127.0.0.1:8081/whep/1`）。
+1. Chrome / Edge で `http://127.0.0.1:8080/` を開き **Start Publishing**（`POST /whip/1`）。
+2. 別タブで `http://127.0.0.1:8081/` を開き **Connect**（`POST /whep/1`）。
 
 **方法 B：OBS Studio（WHIP）から配信する**
 1. 「設定」→「配信」：サービス = `WHIP`、サーバー = `http://127.0.0.1:8080/whip/1`。

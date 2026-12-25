@@ -312,7 +312,9 @@ impl OriginRuntime {
 
         let signaling = SignalingServer::bind(
             config.http_bind,
-            SignalingConfig::new("whip").with_bearer_token(config.bearer_token),
+            SignalingConfig::new("whip")
+                .with_bearer_token(config.bearer_token)
+                .with_index_html(include_str!("../../../web/whip-test.html")),
         )?;
 
         let edges: HashMap<EdgeId, SocketAddr> = config.edges.into_iter().collect();
